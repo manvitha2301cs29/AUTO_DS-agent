@@ -5,9 +5,9 @@ Pipeline flow handled here:
   2. User reviews/overrides decisions and clicks "Approve EDA".
   3. resume_graph_sync runs: hitl_eda -> leakage_agent -> STOPS at hitl_leakage.
   4. Page re-renders showing the leakage report.
-  5. User clicks "Approve Leakage & run Feature Agent".
-  6. resume_graph_sync runs: hitl_leakage -> feature_agent -> STOPS at hitl_features.
-  7. Phase advances to "features".
+  5. User clicks "Approve Leakage" and moves to Distribution Analysis.
+  6. Distribution Analysis resumes the graph into feature_agent when the user continues.
+  7. Phase advances to "features" only after that handoff.
 """
 from __future__ import annotations
 import numpy as np
@@ -17,11 +17,10 @@ import matplotlib.pyplot as plt
 import streamlit as st
 
 from utils.serialization import b64_to_df
-from utils.stats_safety import clean_numeric_frame_for_corr
 from ui.components import alert, badge, metrics_row, b64_image
-from ui.graph_helpers import get_state, resume_graph_sync, safe_state, persist, fig_b64
+from ui.graph_helpers import get_state, resume_graph_sync, update_graph_state, safe_state, persist, fig_b64
 from ui.state_store import update_store
-from ui.workflow_controls import reopen_workflow_stage
+from ui.workflow_controls import render_reopen_controls
 
 STRATEGIES = [
     'keep_as_is','drop','median_impute','mean_impute','knn_impute',
@@ -46,53 +45,140 @@ def _to_python(obj):
     return obj
 
 
-def _render_leakage_report(leakage_report: dict) -> None:
-    """Render the leakage agent's structured report."""
+def _apply_leakage_overrides(leakage_report: dict, kept_cols: list[str]) -> dict:
+    """Return a leakage report with user keep overrides applied."""
+    kept = set(kept_cols or [])
+    if not leakage_report:
+        return {}
+
+    report = {k: _to_python(v) for k, v in leakage_report.items()}
+    report["user_kept_overrides"] = sorted(kept)
+    report["dropped_by_leakage"] = [
+        col for col in report.get("dropped_by_leakage", []) if col not in kept
+    ]
+    report["n_dropped"] = len(report["dropped_by_leakage"])
+
+    verdicts = dict(report.get("llm_verdicts") or {})
+    for col in kept:
+        prior = dict(verdicts.get(col) or {})
+        reason = prior.get("reason") or prior.get("reasoning") or "User overrode the leakage drop recommendation."
+        prior["verdict"] = "keep"
+        prior["reason"] = f"{reason} User override kept this flagged column."
+        verdicts[col] = prior
+    report["llm_verdicts"] = verdicts
+    return report
+
+
+def _restore_kept_flagged_decisions(decisions: dict, kept_cols: list[str]) -> dict:
+    """Restore the original preprocessing strategy for user-kept flagged columns."""
+    kept = set(kept_cols or [])
+    restored = {k: _to_python(v) for k, v in (decisions or {}).items()}
+    for col in kept:
+        info = restored.get(col, {})
+        if not isinstance(info, dict):
+            info = {}
+        prev_strategy = info.get("previous_strategy", "keep_as_is")
+        prev_rationale = info.get("previous_rationale", "")
+        restored[col] = {
+            "strategy": prev_strategy,
+            "rationale": (
+                "[User override] Kept despite leakage warning."
+                + (f" Restored prior rationale: {prev_rationale}" if prev_rationale else "")
+            ),
+        }
+    return restored
+
+
+def _render_leakage_report(leakage_report: dict, col_descs: dict = None) -> None:
+    """Render the leakage agent structured report with full decision context."""
     st.markdown("### 🛡 Leakage Detection Report")
     overall = leakage_report.get("overall_risk", "unknown")
     colour = {"low": "#22c55e", "medium": "#facc15", "high": "#ef4444"}.get(overall, "#888")
+
+    semantic_found = leakage_report.get("semantic_leakage_found", False)
+    descs_used     = leakage_report.get("descriptions_used", False)
+
     st.markdown(
         f'<div style="background:#1a1a2e;border:1px solid {colour};border-radius:8px;'
         f'padding:0.75rem 1rem;margin-bottom:1rem;">'
         f'<span style="color:{colour};font-weight:700;">Overall risk: {overall.upper()}</span>'
-        f'<br><span style="color:#aaa;font-size:.9rem;">{leakage_report.get("leakage_summary","")}</span>'
+        + (f' &nbsp;🔍 <span style="color:#a78bfa;font-size:.8rem;">Semantic leakage detected</span>' if semantic_found else '')
+        + (f' &nbsp;🧠 <span style="color:#60a5fa;font-size:.8rem;">Column descriptions used</span>' if descs_used else '')
+        + f'<br><span style="color:#aaa;font-size:.9rem;">{leakage_report.get("leakage_summary","")}</span>'
         f'</div>',
         unsafe_allow_html=True,
     )
 
-    high_risk  = leakage_report.get("high_risk_columns", [])
-    medium_risk = leakage_report.get("medium_risk_columns", [])
-    dropped    = leakage_report.get("dropped_by_leakage", [])
+    high_risk      = leakage_report.get("high_risk_columns", [])
+    medium_risk    = leakage_report.get("medium_risk_columns", [])
+    semantic_susp  = leakage_report.get("semantic_suspects", [])
+    dropped        = leakage_report.get("dropped_by_leakage", [])
+    target_scores  = leakage_report.get("target_scores", {})
+    llm_verdicts   = leakage_report.get("llm_verdicts", {})
+    user_kept      = leakage_report.get("user_kept_overrides", [])
+    col_descs      = col_descs or {}
 
-    c1, c2, c3 = st.columns(3)
-    c1.metric("High-risk columns", len(high_risk))
-    c2.metric("Medium-risk columns", len(medium_risk))
-    c3.metric("Dropped by leakage", len(dropped))
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("High-risk", len(high_risk))
+    c2.metric("Medium-risk", len(medium_risk))
+    c3.metric("Semantic suspects", len(semantic_susp))
+    c4.metric("Dropped", len(dropped))
 
     if dropped:
         alert(
-            f"🚫 <strong>{len(dropped)} column(s) dropped</strong> due to leakage risk: "
+            f"🚫 <strong>{len(dropped)} column(s) dropped</strong>: "
             + ", ".join(f"<code>{c}</code>" for c in dropped),
             "error",
         )
+    if user_kept:
+        alert(
+            f"✅ <strong>{len(user_kept)} flagged column(s) kept by you</strong>: "
+            + ", ".join(f"<code>{c}</code>" for c in user_kept),
+            "info",
+        )
+
+    def _col_detail(col: str, default_reason: str) -> None:
+        verdict   = llm_verdicts.get(col, {})
+        reason    = verdict.get("reason") or verdict.get("reasoning") or default_reason
+        action    = verdict.get("verdict", "")
+        score     = target_scores.get(col)
+        desc      = col_descs.get(col, {}).get("meaning", "") if col_descs else ""
+        score_str = f"  |  score: `{score:.3f}`" if isinstance(score, float) else ""
+        action_badge = (
+            " 🚫 **dropped**" if action == "drop"
+            else " ✅ kept" if action == "keep"
+            else ""
+        )
+        st.markdown(f"**`{col}`**{action_badge}{score_str}")
+        if desc:
+            st.caption(f"Description: {desc}")
+        st.markdown(f"> {reason}")
+
     if high_risk:
-        with st.expander("🔴 High-risk columns", expanded=True):
+        with st.expander("🔴 High-risk columns — approve each drop decision", expanded=True):
+            st.caption(
+                "These columns have high statistical correlation with the target. "
+                "The LLM has reviewed each one against its description to decide drop vs keep."
+            )
             for col in high_risk:
-                verdict = leakage_report.get("llm_verdicts", {}).get(col, {})
-                st.markdown(f"**`{col}`** — {verdict.get('reasoning', 'High leakage score')}")
+                _col_detail(col, "High statistical correlation with target.")
+                st.divider()
+
+    if semantic_susp and not any(c in high_risk + medium_risk for c in semantic_susp):
+        with st.expander("🟣 Semantic suspects — low stats but description implies leakage"):
+            st.caption(
+                "These columns scored low statistically but their descriptions suggest "
+                "they may encode or derive from the target value."
+            )
+            for col in semantic_susp:
+                _col_detail(col, "Description suggests semantic relationship with target.")
+                st.divider()
+
     if medium_risk:
         with st.expander("🟡 Medium-risk columns"):
             for col in medium_risk:
-                verdict = leakage_report.get("llm_verdicts", {}).get(col, {})
-                st.markdown(f"**`{col}`** — {verdict.get('reasoning', 'Moderate leakage score')}")
-
-    user_kept = leakage_report.get("user_kept_columns", [])
-    if user_kept:
-        kept_list = ", ".join(f"<code>{c}</code>" for c in user_kept)
-        alert(
-            "⚠️ User kept flagged columns for downstream modeling: " + kept_list,
-            "warning",
-        )
+                _col_detail(col, "Moderate statistical correlation with target.")
+                st.divider()
 
 
 def page_eda(_rt):
@@ -105,6 +191,14 @@ def page_eda(_rt):
     tid = st.session_state.tid
     st.markdown(f'{badge("Phase 2")} <h1 style="display:inline;margin-left:.5rem;">EDA Agent</h1>', unsafe_allow_html=True)
     st.caption("Review dataset analysis, preprocessing decisions, and leakage detection.")
+    render_reopen_controls(
+        tid=tid,
+        location="eda_page",
+        controls=[
+            ("Reopen EDA Decisions", "eda", "eda"),
+            ("Reopen Leakage Review", "leakage", "eda"),
+        ],
+    )
 
     analysis = s.get("eda_analysis", {})
     metrics_row([
@@ -113,6 +207,33 @@ def page_eda(_rt):
         ("High-null cols",   len(analysis.get("high_null_columns", []))),
         ("High-skew cols",   len(analysis.get("high_skew_columns", []))),
     ])
+
+    # ── Code-execution loop transparency panel ───────────────────────────────
+    exec_log = analysis.get("execution_log") or s.get("eda_execution_log") or []
+    if exec_log:
+        rounds    = len(exec_log)
+        succeeded = analysis.get("code_execution_success", False)
+        icon      = "✅" if succeeded else "⚠️"
+        with st.expander(
+            f"{icon} EDA Code-Execution Log — {rounds} round(s), "
+            f"{'code ran successfully' if succeeded else 'fell back to basic stats'}",
+            expanded=not succeeded,
+        ):
+            for entry in exec_log:
+                r_icon = "✅" if entry.get("status") == "success" else "❌"
+                st.markdown(
+                    f"{r_icon} **Round {entry['round']}** — {entry['status']}  "
+                    f"| code: {entry.get('code_len', 0)} chars  "
+                    f"| stdout: {entry.get('stdout_len', 0)} chars  "
+                    f"| result keys: `{entry.get('result_keys', [])}`"
+                )
+                if entry.get("error"):
+                    st.code(entry["error"][:600], language="text")
+            # Show what the code actually captured (the output fed to reasoning LLM)
+            code_output = s.get("eda_code_output", "")
+            if code_output:
+                with st.expander("📋 Raw execution output (fed to reasoning LLM)", expanded=False):
+                    st.code(code_output[:3000], language="text")
 
     if s.get("eda_report"):
         with st.expander("📊 EDA Agent Report", expanded=True):
@@ -166,10 +287,10 @@ def page_eda(_rt):
                     return
                 full_state = get_state(tid)
                 df = b64_to_df(full_state["df_parquet_b64"])
-                numeric_df = clean_numeric_frame_for_corr(df)
-                if numeric_df.shape[1] >= 2:
-                    corr = numeric_df.corr()
-                    sz = max(8, min(14, numeric_df.shape[1]))
+                num_cols = df.select_dtypes(include="number").columns.tolist()
+                if len(num_cols) >= 2:
+                    corr = df[num_cols].corr()
+                    sz = max(8, min(14, len(num_cols)))
                     fig, ax = plt.subplots(figsize=(sz, sz * 0.8))
                     fig.patch.set_facecolor("#1a1a2e")
                     ax.set_facecolor("#1a1a2e")
@@ -196,7 +317,7 @@ def page_eda(_rt):
                     _rt.set_key(tid, "_plt_corr", b64)
                     cached_corr = b64
                 else:
-                    alert("Not enough clean numeric columns for correlation heatmap.", "warning")
+                    alert("Not enough numeric columns for correlation heatmap.", "warning")
         if cached_corr:
             b64_image(cached_corr, "Correlation heatmap")
 
@@ -233,8 +354,8 @@ def page_eda(_rt):
 
     # ── STEP 1: EDA approval -> triggers leakage agent ────────────────────────
     if not eda_approved:
-        if st.button("✅ Approve EDA & run Leakage Detection →", width="stretch"):
-            with st.spinner("Leakage Detection Agent scanning for data leakage…"):
+        if st.button("Approve EDA Strategy and run Leakage Detection", use_container_width=True):
+            with st.spinner("Leakage Agent is reviewing the approved EDA strategy..."):
                 try:
                     resolved = {
                         col: {
@@ -266,111 +387,51 @@ def page_eda(_rt):
                     alert(f"Leakage detection error: {e}", "error")
         return
 
-    reopen_col1, reopen_col2 = st.columns(2)
-    if reopen_col1.button("↩ Reopen EDA Decisions", width="stretch"):
-        reopen_workflow_stage(
-            "eda",
-            tid=tid,
-            phase="eda",
-            note="[Workflow] Reopened EDA decisions for revision.",
-        )
-
     # ── STEP 2: Show leakage report + approval -> triggers feature agent ───────
     leakage_report = s.get("leakage_report") or {}
-    if leakage_report:
-        _render_leakage_report(leakage_report)
+    user_kept_flagged_columns = list(s.get("user_kept_flagged_columns") or [])
+    leakage_report_view = _apply_leakage_overrides(leakage_report, user_kept_flagged_columns)
+    if leakage_report_view:
+        _render_leakage_report(leakage_report_view, col_descs=s.get("column_descriptions") or {})
     else:
         alert("ℹ️ No leakage issues detected — leakage agent found no flagged columns.", "info")
 
     if leakage_approved:
-        alert("✅ EDA & Leakage approved — Feature Agent has already run. Navigate forward via the sidebar.", "success")
-        if reopen_col2.button("↩ Reopen Leakage Review", width="stretch"):
-            reopen_workflow_stage(
-                "leakage",
-                tid=tid,
-                phase="eda",
-                note="[Workflow] Reopened leakage review for revision.",
-            )
+        alert("EDA and leakage are approved. Continue with Distribution Analysis before Feature Engineering.", "success")
         return
 
-    if reopen_col2.button("↩ Reopen Leakage Review", width="stretch"):
-        reopen_workflow_stage(
-            "leakage",
-            tid=tid,
-            phase="eda",
-            note="[Workflow] Reopened leakage review for revision.",
+    dropped_candidates = leakage_report.get("dropped_by_leakage", [])
+    if dropped_candidates:
+        kept_flagged_columns = st.multiselect(
+            "Keep flagged columns anyway",
+            options=dropped_candidates,
+            default=[c for c in user_kept_flagged_columns if c in dropped_candidates],
+            help="Use this if the leakage checker dropped a real input column by mistake. Selected columns will be restored before feature engineering and training.",
         )
-
-    flagged_candidates = []
-    for col_group in (
-        leakage_report.get("dropped_by_leakage", []),
-        leakage_report.get("high_risk_columns", []),
-        leakage_report.get("medium_risk_columns", []),
-    ):
-        for col in col_group:
-            if col not in flagged_candidates:
-                flagged_candidates.append(col)
-
-    kept_default = leakage_report.get("user_kept_columns", [])
-    keep_flagged = []
-    if flagged_candidates:
-        st.markdown("### Leakage Overrides")
-        st.caption(
-            "If a flagged column is genuinely available at prediction time and important for the model, "
-            "keep it here. This skips the automatic leakage drop, but the warning stays visible."
-        )
-        keep_flagged = st.multiselect(
-            "Keep selected flagged columns",
-            options=flagged_candidates,
-            default=[c for c in kept_default if c in flagged_candidates],
-            help="Use this only for columns you are confident are not target leakage.",
-            key=f"leakage_keep_cols_{tid}",
-        )
+    else:
+        kept_flagged_columns = []
 
     st.markdown("---")
-    if st.button("✅ Approve Leakage Report & run Feature Agent →", width="stretch"):
-        with st.spinner("Feature Agent engineering features…"):
+    if st.button("Approve Leakage Report and open Distribution Analysis", use_container_width=True):
+        with st.spinner("Saving leakage approval and opening Distribution Analysis..."):
             try:
-                next_report = dict(leakage_report)
-                keep_set = set(keep_flagged)
-                if keep_set:
-                    next_report["user_kept_columns"] = list(keep_flagged)
-                    next_report["dropped_by_leakage"] = [
-                        c for c in leakage_report.get("dropped_by_leakage", [])
-                        if c not in keep_set
-                    ]
-                    next_report["n_dropped"] = len(next_report["dropped_by_leakage"])
-                else:
-                    next_report["user_kept_columns"] = []
-
-                next_decisions = _to_python(dict(s.get("preprocessing_decisions") or {}))
-                for col in keep_flagged:
-                    current = next_decisions.get(col, {})
-                    rationale = str(current.get("rationale", ""))
-                    if current.get("strategy") == "drop" and rationale.startswith("[Leakage Agent]"):
-                        next_decisions[col] = {
-                            "strategy": "keep_as_is",
-                            "rationale": "[User Override] Kept after leakage review.",
-                        }
-
-                # Graph runs: hitl_leakage -> feature_agent -> STOPS at hitl_features
-                state = resume_graph_sync(
+                resolved_decisions = _restore_kept_flagged_decisions(decisions, kept_flagged_columns)
+                resolved_leakage_report = _apply_leakage_overrides(leakage_report, kept_flagged_columns)
+                update_graph_state(
                     {
+                        "preprocessing_decisions": resolved_decisions,
+                        "leakage_report": resolved_leakage_report,
+                        "user_kept_flagged_columns": kept_flagged_columns,
                         "hitl_leakage_approved": True,
-                        "leakage_report": _to_python(next_report),
-                        "preprocessing_decisions": next_decisions,
-                        "openai_api_key": st.session_state.openai_key,
                     },
                     tid,
                 )
-                if state.get("loop_verdict") == "error":
-                    alert(f"❌ Pipeline error: {state.get('loop_reasoning','')}", "error")
-                    return
-                persist(tid, state, phase="features")
+                state = get_state(tid)
+                persist(tid, state, phase="distributions")
                 st.session_state.pipeline_state = safe_state(state)
-                st.session_state.phase = "features"
-                update_store(pipeline_state=safe_state(state), phase="features")
-                st.success(f"✅ Feature Agent proposed {len(state.get('feature_proposals', []))} features!")
+                st.session_state.phase = "distributions"
+                update_store(pipeline_state=safe_state(state), phase="distributions")
+                st.success("Leakage approved. Distribution Analysis is ready.")
                 st.rerun()
             except Exception as e:
-                alert(f"Feature agent error: {e}", "error")
+                alert(f"Distribution Analysis handoff error: {e}", "error")
