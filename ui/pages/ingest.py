@@ -190,7 +190,8 @@ def _render_column_intelligence(df: pd.DataFrame, descs: dict, ci_cache_key: str
                 st.session_state[_step_key] = 3
             else:
                 st.session_state[_step_key] = 2
-            st.rerun()
+            # Use needs_rerun flag — st.rerun() inside expanders is silently swallowed
+            st.session_state[f"{ci_cache_key}__needs_rerun"] = True
 
     # ══════════════════════════════════════════════════════════════════════════
     # STEP 2 — AI comparison (only for columns where user gave input)
@@ -222,7 +223,8 @@ def _render_column_intelligence(df: pd.DataFrame, descs: dict, ci_cache_key: str
             st.session_state[_comparisons_key] = comparisons
 
         st.session_state[_step_key] = 3
-        st.rerun()
+        # Use needs_rerun flag — st.rerun() inside expanders is silently swallowed
+        st.session_state[f"{ci_cache_key}__needs_rerun"] = True
 
     # ══════════════════════════════════════════════════════════════════════════
     # STEP 3 — User makes final choice per column
@@ -318,7 +320,7 @@ def _render_column_intelligence(df: pd.DataFrame, descs: dict, ci_cache_key: str
         if nav_col1.button("← Back", key=f"{ci_cache_key}__back", use_container_width=True):
             st.session_state[_step_key] = 1
             st.session_state[_comparisons_key] = {}
-            st.rerun()
+            st.session_state[f"{ci_cache_key}__needs_rerun"] = True
 
         if nav_col2.button(
             "🔄 Reset",
@@ -329,318 +331,306 @@ def _render_column_intelligence(df: pd.DataFrame, descs: dict, ci_cache_key: str
             for k in (_user_inputs_key, _comparisons_key, _final_key, _step_key,
                       ci_cache_key, f"{ci_cache_key}__done"):
                 st.session_state.pop(k, None)
-            st.rerun()
+            st.session_state[f"{ci_cache_key}__needs_rerun"] = True
 
         nav_col3.success("✅ Descriptions finalised — scroll down to set your target.")
 
 
 def _render_column_intelligence_v2(
-    df: pd.DataFrame,
+    df,
     descs: dict,
     ci_cache_key: str,
     api_key: str = "",
     dataset_name: str = "Uploaded dataset",
 ):
-    """User-first column description flow.
+    from utils.column_intelligence import column_descriptions, _fallback_descriptions
 
-    Step 1 collects optional user descriptions without calling AI.
-    Step 2 generates AI descriptions once.
-    Step 3 lets the user choose/edit the final description per column.
-    """
-    st.markdown("### Column Intelligence")
+    # ── State keys ────────────────────────────────────────────────────────────
+    _user_inputs_key        = f"{ci_cache_key}__user_inputs"
+    _ai_descs_key           = f"{ci_cache_key}__ai_descs"
+    _final_key              = f"{ci_cache_key}__final"
+    _step_key               = f"{ci_cache_key}__step"
+    _ai_error_key           = f"{ci_cache_key}__ai_error"
+    _generate_requested_key = f"{ci_cache_key}__generate_requested"
+    _generation_mode_key    = f"{ci_cache_key}__generation_mode"
+
+    if _step_key        not in st.session_state: st.session_state[_step_key]        = 1
+    if _user_inputs_key not in st.session_state: st.session_state[_user_inputs_key] = {}
+    if _final_key       not in st.session_state: st.session_state[_final_key]       = {}
 
     live_descs = st.session_state.get(ci_cache_key)
-    if isinstance(live_descs, dict):
+    if isinstance(live_descs, dict) and live_descs:
         descs = live_descs
     else:
         st.session_state[ci_cache_key] = descs
 
-    _user_inputs_key = f"{ci_cache_key}__user_inputs"
-    _ai_descs_key = f"{ci_cache_key}__ai_descs"
-    _comparisons_key = f"{ci_cache_key}__comparisons"
-    _final_key = f"{ci_cache_key}__final"
-    _step_key = f"{ci_cache_key}__step"
-    _ai_error_key = f"{ci_cache_key}__ai_error"
-    _choice_key = f"{ci_cache_key}__choices"
-
-    if _user_inputs_key not in st.session_state:
-        st.session_state[_user_inputs_key] = {}
-    if _comparisons_key not in st.session_state:
-        st.session_state[_comparisons_key] = {}
-    if _final_key not in st.session_state:
-        st.session_state[_final_key] = {}
-    if _choice_key not in st.session_state:
-        st.session_state[_choice_key] = {}
-    if _step_key not in st.session_state:
-        st.session_state[_step_key] = 1
-
-    if _ai_descs_key in st.session_state:
-        descs.clear()
-        descs.update(st.session_state[_ai_descs_key])
-
-    step = st.session_state[_step_key]
+    step        = st.session_state[_step_key]
     user_inputs = st.session_state[_user_inputs_key]
-    comparisons = st.session_state[_comparisons_key]
     final_picks = st.session_state[_final_key]
-    choices = st.session_state[_choice_key]
 
-    def _queue_ai_generation() -> None:
-        for c in df.columns:
-            widget_key = f"{ci_cache_key}__inp_{c}"
-            if widget_key in st.session_state:
-                user_inputs[c] = str(st.session_state.get(widget_key, "")).strip()
-        st.session_state[_user_inputs_key] = user_inputs
-        st.session_state[_step_key] = 2
-
-    def _generate_ai_descriptions_now() -> dict:
-        """Generate AI descriptions immediately and store them in session state.
-
-        All session_state writes happen before any st.spinner() call so that
-        st.rerun() fired *after* this function returns is safe from any
-        spinner/expander nesting context (which can silently swallow reruns in
-        some Streamlit versions).
-        """
-        # Flush widget values into session state before the spinner hides them
-        for c in df.columns:
-            widget_key = f"{ci_cache_key}__inp_{c}"
-            if widget_key in st.session_state:
-                user_inputs[c] = str(st.session_state.get(widget_key, "")).strip()
-        st.session_state[_user_inputs_key] = user_inputs
-
-        # Run the LLM call inside the spinner but keep all state writes outside
-        generated = None
-        error_msg = None
-        with st.spinner("AI is analysing column meanings..."):
-            try:
-                generated = column_descriptions(df, dataset_name, api_key)
-            except Exception as exc:
-                error_msg = f"AI description generation failed ({exc}). Fallback descriptions were used."
-
-        if generated is None:
-            generated = _fallback_descriptions(df)
-
-        # All state writes happen AFTER the spinner context exits
-        if error_msg:
-            st.session_state[_ai_error_key] = error_msg
-        else:
-            st.session_state.pop(_ai_error_key, None)
-
-        st.session_state[_ai_descs_key] = generated
-        st.session_state[ci_cache_key] = generated
-        descs.clear()
-        descs.update(generated)
-
-        next_finals = {
-            c: generated.get(c, {}).get("meaning", "") or user_inputs.get(c, "")
-            for c in df.columns
-        }
-        st.session_state[_final_key] = next_finals
-        st.session_state[_step_key] = 3
-        return generated
-
-    def _render_ai_preview(generated: dict):
-        if st.session_state.get(_ai_error_key):
-            st.warning(st.session_state[_ai_error_key])
-        else:
-            st.success("AI descriptions generated. Review and choose the final text below.")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "column": col,
-                    "type_label": generated.get(col, {}).get("type_label", "Unknown"),
-                    "ai_description": generated.get(col, {}).get("meaning", ""),
-                }
-                for col in df.columns
-            ]),
-            use_container_width=True,
-            hide_index=True,
+    # ── Step indicator (2 real steps) ─────────────────────────────────────────
+    STEPS = [
+        ("1", "Your descriptions", "Optionally describe each column, then click Generate"),
+        ("2", "Review & choose",   "Pick AI or your description; edit freely"),
+    ]
+    active_idx = 0 if step == 1 else 1
+    si_cols = st.columns(2)
+    for i, (num, title, sub) in enumerate(STEPS):
+        done   = i < active_idx
+        active = i == active_idx
+        bg     = "#2a4a1a" if active else ("#0d2e18" if done else "#13132a")
+        border = "#6ee7a0" if active else ("#59a14f" if done else "#2a2a4a")
+        color  = "#e8f5e9" if active else ("#6ee7a0" if done else "#888")
+        prefix = "✅ " if done else ""
+        si_cols[i].markdown(
+            f"<div style='background:{bg};border:1px solid {border};border-radius:8px;"
+            f"padding:10px 14px;'>"
+            f"<div style='font-size:0.7rem;color:{color};font-weight:700;'>{prefix}{num} · {title}</div>"
+            f"<div style='font-size:0.75rem;color:#666;'>{sub}</div>"
+            f"</div>",
+            unsafe_allow_html=True,
         )
-        if st.button("Continue to final choices →", key=f"{ci_cache_key}__continue_after_ai"):
-            # Explicitly set step=3 before rerun so it is guaranteed in session state
-            st.session_state[_step_key] = 3
-            st.rerun()
+    st.markdown("<br>", unsafe_allow_html=True)
 
-    steps_html = ""
-    for i, (label, desc_s) in enumerate([
-        ("1 · Your descriptions", "Optionally describe each column"),
-        ("2 · AI descriptions", "AI describes columns once"),
-        ("3 · Final choice", "Choose or edit final text"),
-    ], 1):
-        active = step == i
-        done = step > i
-        fg = "#c6f135" if active else ("#59a14f" if done else "#555")
-        bg = "#1a2e08" if active else ("#0d2e18" if done else "#12132a")
-        border = "#c6f135" if active else ("#59a14f" if done else "#2a2b45")
-        steps_html += (
-            f'<div style="background:{bg};border:1px solid {border};border-radius:6px;'
-            f'padding:8px 14px;flex:1;margin:0 4px;">'
-            f'<div style="color:{fg};font-weight:700;font-size:0.85rem;">{label}</div>'
-            f'<div style="color:#8888aa;font-size:0.76rem;">{desc_s}</div>'
-            f'</div>'
-        )
-    st.markdown(f'<div style="display:flex;gap:4px;margin-bottom:16px;">{steps_html}</div>', unsafe_allow_html=True)
-
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 1 — User types optional descriptions + clicks Generate
+    # ─────────────────────────────────────────────────────────────────────────
     if step == 1:
-        st.caption("Add your own description for any column, or leave it blank. AI runs only in the next step.")
-        top_col1, top_col2 = st.columns([3, 1])
+        st.caption(
+            "Add your own description for any column (or leave blank). "
+            "Click **Generate AI descriptions** when ready — AI will fill the rest."
+        )
+
         if not api_key:
-            top_col1.warning("Enter your OpenAI API key in the sidebar before generating AI descriptions.")
-        top_col2.button(
-            "Generate AI descriptions",
-            key=f"{ci_cache_key}__step1_next_top",
-            use_container_width=True,
-            disabled=not api_key,
-            help="Enter your OpenAI API key first." if not api_key else "",
-            on_click=_queue_ai_generation,
+            st.info("ℹ️ No OpenAI API key — Generate will use smart heuristic descriptions.")
+
+        def _queue_generate():
+            st.session_state[_generate_requested_key] = True
+
+        _, btn_col = st.columns([3, 1])
+        btn_col.button(
+            "Generate AI descriptions →", key=f"{ci_cache_key}__gen_top",
+            use_container_width=True, type="primary", on_click=_queue_generate,
         )
 
         for col in df.columns:
-            type_label = descs.get(col, {}).get("type_label", "Unknown")
-            examples = descs.get(col, {}).get("examples", [])
-            ex_str = " · ".join(str(e) for e in examples[:3]) if examples else "—"
-            null_pct = df[col].isna().mean() * 100
+            type_label = descs.get(col, {}).get("type_label", "")
+            examples   = descs.get(col, {}).get("examples", [])
+            ex_str     = " · ".join(str(e) for e in examples[:3]) if examples else ""
+            null_pct   = float(df[col].isna().mean() * 100)
 
-            h1, h2, h3 = st.columns([2, 1.2, 0.8])
-            h1.markdown(
-                f'<span style="font-weight:700;color:#e8e8f5;">{col}</span> {_type_badge(type_label)}',
+            c1, c2, c3 = st.columns([2, 2, 1])
+            c1.markdown(
+                f"**{col}**" + (f" {_type_badge(type_label)}" if type_label else ""),
                 unsafe_allow_html=True,
             )
-            h2.markdown(
-                f'<span style="color:#8888aa;font-size:0.8rem;font-style:italic;">{ex_str}</span>',
-                unsafe_allow_html=True,
-            )
-            h3.markdown(
-                f'<span style="color:{"#e15759" if null_pct > 20 else "#555"};font-size:0.8rem;">null: {null_pct:.1f}%</span>',
-                unsafe_allow_html=True,
-            )
-            user_val = st.text_input(
-                f"Your description for {col}",
+            if ex_str: c2.caption(ex_str)
+            c3.caption(f"null: {null_pct:.1f}%")
+
+            val = st.text_input(
+                f"Description for {col}",
                 value=user_inputs.get(col, ""),
                 key=f"{ci_cache_key}__inp_{col}",
                 placeholder="Optional: describe this column in your own words...",
                 label_visibility="collapsed",
             )
-            user_inputs[col] = user_val.strip()
-            st.markdown('<hr style="border:none;border-top:1px solid #1e1f35;margin:6px 0;">', unsafe_allow_html=True)
-
-        st.session_state[_user_inputs_key] = user_inputs
-        filled = sum(1 for v in user_inputs.values() if v)
-        skipped = len(df.columns) - filled
-        c1, c2 = st.columns([3, 1])
-        c1.caption(f"**{filled}** column(s) with your description · **{skipped}** left blank.")
-        c2.button(
-            "Generate AI descriptions ->",
-            key=f"{ci_cache_key}__step1_next",
-            use_container_width=True,
-            disabled=not api_key,
-            help="Enter your OpenAI API key first." if not api_key else "",
-            on_click=_queue_ai_generation,
-        )
-        return st.session_state.get(ci_cache_key, descs)
-
-    if step == 2:
-        if _ai_descs_key not in st.session_state:
-            _generate_ai_descriptions_now()
-        else:
-            st.session_state[_step_key] = 3
-        step = 3
-
-    if step == 3:
-        ai_descs = st.session_state.get(_ai_descs_key, descs)
-        if not ai_descs:
-            # Guard: if ai_descs somehow empty, fall back and show a clear error
-            st.error(
-                "AI descriptions are missing — this can happen if the AI call "
-                "failed silently. Fallback descriptions are shown below. "
-                "Use the Reset button to try again."
-            )
-            ai_descs = descs or _fallback_descriptions(df)
-            st.session_state[_ai_descs_key] = ai_descs
-        if st.session_state.get(_ai_error_key):
-            st.warning(st.session_state[_ai_error_key])
-        st.caption("Choose AI text, your text, or edit the final description directly.")
-        for col in df.columns:
-            ai_meaning = ai_descs.get(col, {}).get("meaning", "")
-            type_label = ai_descs.get(col, {}).get("type_label", "Unknown")
-            user_desc = user_inputs.get(col, "")
-            comp = comparisons.get(col)
-
+            user_inputs[col] = val.strip()
             st.markdown(
-                f'<div style="font-weight:700;color:#e8e8f5;margin-bottom:4px;">{col} {_type_badge(type_label)}</div>',
+                "<hr style='border:none;border-top:1px solid #1e1f35;margin:4px 0;'>",
                 unsafe_allow_html=True,
             )
-            if comp:
+
+        st.session_state[_user_inputs_key] = user_inputs
+        filled  = sum(1 for v in user_inputs.values() if v)
+        skipped = len(df.columns) - filled
+        c1, c2  = st.columns([3, 1])
+        c1.caption(f"**{filled}** described · **{skipped}** blank")
+        c2.button(
+            "Generate AI descriptions →", key=f"{ci_cache_key}__gen_bottom",
+            use_container_width=True, type="primary", on_click=_queue_generate,
+        )
+
+        if st.session_state.pop(_generate_requested_key, False):
+            generated       = None
+            error_msg       = None
+            generation_mode = "fallback"
+            if api_key:
+                with st.spinner("🤖 AI is analysing your columns…"):
+                    try:
+                        generated       = column_descriptions(df, dataset_name, api_key)
+                        generation_mode = "llm"
+                    except Exception as exc:
+                        error_msg = str(exc)
+            if not generated:
+                generated       = _fallback_descriptions(df)
+                generation_mode = "fallback"
+                if not api_key and not error_msg:
+                    error_msg = "No API key — heuristic descriptions used."
+
+            st.session_state[_ai_descs_key]       = generated
+            st.session_state[ci_cache_key]         = generated
+            st.session_state[_final_key]           = {}
+            st.session_state[_generation_mode_key] = generation_mode
+            # Clear any stale radio-prev and text-input widget state from a
+            # prior visit to step 3 so choices reset cleanly.
+            for _col in df.columns:
+                st.session_state.pop(f"{ci_cache_key}__radio_{_col}__prev", None)
+                st.session_state.pop(f"{ci_cache_key}__final_{_col}", None)
+            if error_msg:
+                st.session_state[_ai_error_key] = error_msg
+            else:
+                st.session_state.pop(_ai_error_key, None)
+            st.session_state[_step_key] = 3
+            st.session_state[f"{ci_cache_key}__needs_rerun"] = True
+
+        return descs
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 3 — Review: choose between AI and user description, edit, confirm
+    # ─────────────────────────────────────────────────────────────────────────
+    if step == 3:
+        ai_descs        = st.session_state.get(_ai_descs_key) or descs
+        generation_mode = st.session_state.get(_generation_mode_key, "llm")
+
+        if generation_mode == "fallback":
+            err = st.session_state.get(_ai_error_key, "")
+            st.warning(f"⚠️ Heuristic descriptions used (no AI). {err}")
+        else:
+            st.success(
+                "✅ AI descriptions generated. "
+                "For columns where you wrote your own description, choose the one you prefer below."
+            )
+
+        # Pre-populate final_picks on first visit to step 3.
+        # Prefer user text when provided; otherwise fall back to AI text.
+        if not final_picks:
+            final_picks = {
+                col: (user_inputs.get(col, "").strip() or ai_descs.get(col, {}).get("meaning", ""))
+                for col in df.columns
+            }
+            st.session_state[_final_key] = final_picks
+
+        for col in df.columns:
+            ai_text    = ai_descs.get(col, {}).get("meaning", "")
+            user_text  = user_inputs.get(col, "").strip()
+            type_label = ai_descs.get(col, {}).get("type_label", "")
+            examples   = ai_descs.get(col, {}).get("examples", [])
+            ex_str     = " · ".join(str(e) for e in examples[:3]) if examples else ""
+
+            radio_key       = f"{ci_cache_key}__radio_{col}"
+            final_input_key = f"{ci_cache_key}__final_{col}"
+
+            # Column header
+            h1, h2, h3 = st.columns([3, 2, 1])
+            h1.markdown(
+                f"**{col}**" + (f" {_type_badge(type_label)}" if type_label else ""),
+                unsafe_allow_html=True,
+            )
+            if ex_str: h2.caption(ex_str)
+            h3.caption(f"null: {float(df[col].isna().mean() * 100):.1f}%")
+
+            if user_text:
+                # ── Both options available: show radio ────────────────────
+                option_labels = ["👤 Your input", "🤖 AI description"]
+                option_texts  = {"👤 Your input": user_text, "🤖 AI description": ai_text}
+
+                prev_radio = st.session_state.get(f"{radio_key}__prev")
+
+                chosen_label = st.radio(
+                    f"Source for {col}",
+                    option_labels,
+                    index=0,  # default: user's own input
+                    horizontal=True,
+                    key=radio_key,
+                    label_visibility="collapsed",
+                )
+                chosen_text = option_texts[chosen_label]
+
+                # When the radio changes, push the new text into the widget's
+                # session_state key BEFORE the text_input widget is created —
+                # this is the only reliable way to update a keyed text_input.
+                if prev_radio is not None and prev_radio != chosen_label:
+                    st.session_state[final_input_key] = chosen_text
+                st.session_state[f"{radio_key}__prev"] = chosen_label
+
+                is_ai = chosen_label == "🤖 AI description"
+                border_c = "#6366f1" if is_ai else "#22c55e"
+                bg_c     = "#13132a" if is_ai else "#0d2e18"
+                txt_c    = "#c8d8ff" if is_ai else "#86efac"
                 st.markdown(
-                    f'<div style="background:#12132a;border-left:3px solid #7ec8fa;border-radius:4px;'
-                    f'padding:6px 10px;margin-bottom:6px;font-size:0.82rem;color:#7ec8fa;">'
-                    f'AI recommends: <strong>{comp.get("recommendation", "ai")}</strong> - {comp.get("reasoning", "")}</div>',
+                    f"<div style='background:{bg_c};border-left:3px solid {border_c};"
+                    f"border-radius:4px;padding:7px 12px;margin:3px 0 5px 0;"
+                    f"font-size:0.88rem;color:{txt_c};'>"
+                    f"{chosen_text or '<em>no description</em>'}</div>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                # ── Only AI description available ─────────────────────────
+                chosen_text = ai_text
+                st.markdown(
+                    f"<div style='background:#13132a;border-left:3px solid #6366f1;"
+                    f"border-radius:4px;padding:7px 12px;margin:3px 0 5px 0;"
+                    f"font-size:0.88rem;color:#c8d8ff;'>"
+                    f"🤖 {chosen_text or '<em>no description</em>'}</div>",
                     unsafe_allow_html=True,
                 )
 
-            options = {f"AI: {ai_meaning}": ai_meaning}
-            if user_desc:
-                options[f"You: {user_desc}"] = user_desc
-            rec_txt = comp.get("recommended_text") if comp else None
-            if rec_txt and rec_txt not in options.values():
-                options[f"Synthesised: {rec_txt}"] = rec_txt
+            # Initialise the text-input widget state on first render so it
+            # matches the chosen source (user text or AI text).
+            if final_input_key not in st.session_state:
+                st.session_state[final_input_key] = final_picks.get(col, chosen_text)
 
-            option_labels = list(options.keys())
-            default_value = final_picks.get(col)
-            default_idx = 0
-            if default_value in options.values():
-                default_idx = list(options.values()).index(default_value)
-
-            current_choice = choices.get(col)
-            default_idx = option_labels.index(current_choice) if current_choice in option_labels else default_idx
-
-            chosen_label = st.radio(
-                f"_choose_{col}",
-                option_labels,
-                index=default_idx,
-                key=f"{ci_cache_key}__radio_{col}",
-                label_visibility="collapsed",
-                horizontal=True,
+            final_val = st.text_input(
+                "Edit if needed",
+                key=final_input_key,
+                label_visibility="visible",
             )
-            chosen_text = options[chosen_label]
-            if choices.get(col) != chosen_label:
-                choices[col] = chosen_label
-                final_picks[col] = chosen_text
-                st.session_state[f"{ci_cache_key}__final_{col}"] = chosen_text
-            final_text = st.text_input(
-                f"Final description for {col}",
-                value=st.session_state.get(f"{ci_cache_key}__final_{col}", final_picks.get(col, chosen_text)),
-                key=f"{ci_cache_key}__final_{col}",
-                label_visibility="collapsed",
+            final_picks[col] = final_val.strip() or chosen_text
+            st.markdown(
+                "<hr style='border:none;border-top:1px solid #1e1f35;margin:8px 0;'>",
+                unsafe_allow_html=True,
             )
-            final_picks[col] = final_text.strip() or chosen_text
-            st.markdown('<hr style="border:none;border-top:1px solid #1e1f35;margin:6px 0;">', unsafe_allow_html=True)
 
-        final_descs = dict(ai_descs)
+        # Persist final picks back into ai_descs
         for col, text in final_picks.items():
-            if col in final_descs and text:
-                final_descs[col] = {**final_descs[col], "meaning": text}
-        descs.clear()
-        descs.update(final_descs)
-        st.session_state[ci_cache_key] = final_descs
-        st.session_state[_final_key] = final_picks
-        st.session_state[_choice_key] = choices
+            if col in ai_descs:
+                ai_descs[col]["meaning"] = text
+            else:
+                ai_descs[col] = {"meaning": text, "type_label": "", "examples": []}
 
-        nav_col1, nav_col2, nav_col3 = st.columns([1, 1, 2])
-        if nav_col1.button("<- Back", key=f"{ci_cache_key}__back", use_container_width=True):
-            st.session_state[_step_key] = 1
-            st.session_state[_comparisons_key] = {}
-            st.rerun()
-        if nav_col2.button("Reset", key=f"{ci_cache_key}__reset", use_container_width=True):
-            for k in (_user_inputs_key, _ai_descs_key, _ai_error_key, _comparisons_key, _final_key, _choice_key, _step_key, ci_cache_key):
+        st.session_state[ci_cache_key]  = ai_descs
+        st.session_state[_final_key]    = final_picks
+        st.session_state[_ai_descs_key] = ai_descs
+
+        # Navigation
+        nav1, nav2, nav3 = st.columns(3)
+
+        if nav1.button("← Back", key=f"{ci_cache_key}__back", use_container_width=True):
+            st.session_state[_step_key]  = 1
+            st.session_state[_final_key] = {}
+            st.session_state.pop(_ai_descs_key, None)
+            # Clear widget state so step 3 renders fresh on return
+            for _col in df.columns:
+                st.session_state.pop(f"{ci_cache_key}__radio_{_col}__prev", None)
+                st.session_state.pop(f"{ci_cache_key}__final_{_col}", None)
+            st.session_state[f"{ci_cache_key}__needs_rerun"] = True
+            return ai_descs
+
+        if nav2.button("🔄 Reset", key=f"{ci_cache_key}__reset", use_container_width=True):
+            for k in [k for k in list(st.session_state) if ci_cache_key in k]:
                 st.session_state.pop(k, None)
-            for col in df.columns:
-                st.session_state.pop(f"{ci_cache_key}__final_{col}", None)
-                st.session_state.pop(f"{ci_cache_key}__radio_{col}", None)
-            st.rerun()
-        nav_col3.success("Descriptions finalised - scroll down to set your target.")
-        return st.session_state.get(ci_cache_key, descs)
+            st.session_state[f"{ci_cache_key}__needs_rerun"] = True
+            return descs
 
-    return st.session_state.get(ci_cache_key, descs)
+        if nav3.button(
+            "✅ Confirm & save", key=f"{ci_cache_key}__done",
+            use_container_width=True, type="primary",
+        ):
+            st.success("✅ Descriptions saved — scroll down to set your target.")
+
+        return ai_descs
+
+    return descs
 
 
 def _render_target_issues(validation):
@@ -665,7 +655,7 @@ def _render_target_issues(validation):
 
 def page_ingest():
     st.markdown(
-        f'{badge("Phase 0")} <h1 style="display:inline;margin-left:.5rem;">Data Fusion</h1>',
+        f'{badge("Phase 1")} <h1 style="display:inline;margin-left:.5rem;">Data Fusion</h1>',
         unsafe_allow_html=True,
     )
 
@@ -810,6 +800,10 @@ def _render_existing_session(ps: dict, api_key: str, tid: str):
     with st.expander("🧠 Column Intelligence — click to expand / collapse", expanded=True):
         descs = _render_column_intelligence_v2(df, descs, _ci_cache_key, api_key=api_key, dataset_name=ds_name)
 
+    # Rerun OUTSIDE the expander — st.rerun() is silently swallowed inside expanders
+    if st.session_state.pop(f"{_ci_cache_key}__needs_rerun", False):
+        st.rerun()
+
     descs = st.session_state.get(_ci_cache_key, descs)
 
     # Persist any description edits back into pipeline_state
@@ -898,6 +892,10 @@ def _render_upload_ui(df: pd.DataFrame, filename: str, api_key: str):
     with st.expander("🧠 Column Intelligence — click to expand / collapse", expanded=True):
         descs = _render_column_intelligence_v2(df, descs, _ci_cache_key, api_key=api_key, dataset_name=filename)
 
+    # Rerun OUTSIDE the expander — st.rerun() is silently swallowed inside expanders
+    if st.session_state.pop(f"{_ci_cache_key}__needs_rerun", False):
+        st.rerun()
+
     descs = st.session_state.get(_ci_cache_key, descs)
 
     # ── Target & Task selection ───────────────────────────────────────────────
@@ -971,6 +969,7 @@ def _render_upload_ui(df: pd.DataFrame, filename: str, api_key: str):
                     "n_rows":              int(len(df)),
                     "n_cols":              int(len(cols)),
                     "retry_count":         0,
+                    "retry_history":       [],
                     "agent_messages":      [],
                     "openai_api_key":      api_key,
                     # Persist descriptions so returning to this page never re-calls LLM
