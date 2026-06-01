@@ -25,12 +25,13 @@ from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from agents.state import PipelineState
-from utils.agent_utils import agent_error_handler, call_llm_json
+from utils.agent_utils import agent_error_handler, call_llm_json, call_llm_text
 from utils.logger import get_logger
 
 log = get_logger(__name__)
-from utils.serialization import b64_to_df, sanitize_for_msgpack as _sanitize
-from utils.stats_safety import safe_corr
+from utils.serialization import b64_to_df
+from utils.df_cache import get_cached_df
+from utils.agent_utils import sanitize_for_msgpack as _sanitize
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -40,6 +41,9 @@ from utils.stats_safety import safe_corr
 from utils.advanced_features import (
     generate_polynomial_features,
     generate_target_encoding,
+    generate_frequency_features,
+    generate_ratio_features,
+    generate_cluster_features,
 )
 
 
@@ -259,28 +263,45 @@ def _cache_key(meta: dict) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 SYSTEM_PROMPT = """\
-You are a senior feature engineer for automated machine learning.
+You are a senior feature engineer at Google for automated machine learning.
 
-Given column metadata and the target variable, propose 5-8 NEW features.
-Use only arithmetic/logical combinations of existing columns.
-Never reference columns not listed in the metadata.
-Use df['col'] syntax only. No imports, no __, no exec.
+You receive column metadata, statistical test results (effect sizes, p-values, MI scores),
+the target variable, AND human-written column descriptions. Use ALL of this to:
 
-SHAP feedback: if top_shap_features are provided, bias proposals toward combinations
-of those high-impact features and their interaction terms.
+DOMAIN AWARENESS:
+- Propose domain-relevant combinations using the column descriptions
+  (e.g. "price" + "area" → price_per_sqm; "revenue" + "users" → revenue_per_user)
+- NEVER create features equivalent to the target
+- Assign leakage_risk=high when a description reveals the feature encodes the target
 
-Return ONLY valid JSON - no markdown:
+STATISTICAL GUIDANCE:
+- Prioritise features with high MI score (>0.05) or large effect size (Cohen's d > 0.3)
+- Propose non-linear transforms for features with high effect size but low Pearson r
+  (suggests non-linearity: |spearman_rho - pearson_r| > 0.15)
+- Avoid proposing interactions between features flagged for high VIF (multicollinear)
+- For features with significant chi-squared p-value: propose frequency or ordinal encodings
+
+SHAP FEEDBACK:
+- If top_shap_features are provided, bias new proposals toward combinations of those
+  high-impact features and their interaction terms (multiplications, ratios, differences)
+
+PROPOSAL QUALITY:
+- Each proposal must be computable from `df['col']` syntax alone
+- Prefer 6-10 high-quality proposals over 20 low-quality ones
+- Formula must be safe: use df['col'] with arithmetic, no external functions
+
+Return ONLY valid JSON — no markdown:
 {
   "proposals": [
     {
       "name": "<snake_case_name>",
-      "formula": "<expression using df['col'] syntax>",
-      "benefit": "<one sentence on why this helps>",
+      "formula": "<expression using df['col'] syntax — computable, no imports>",
+      "benefit": "<one sentence referencing column meaning AND statistical signal>",
       "leakage_risk": "<low|medium|high>",
       "leakage_reason": "<one sentence>"
     }
   ],
-  "strategy_summary": "<2 sentences on the overall strategy>"
+  "strategy_summary": "<2-3 sentences on the domain-aware and statistically-grounded strategy>"
 }
 """
 
@@ -295,19 +316,20 @@ def feature_agent(state: PipelineState) -> dict:
     api_key = state.get("openai_api_key") or os.getenv("OPENAI_API_KEY")
     model   = os.getenv("FEATURE_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
-    df           = b64_to_df(state["df_parquet_b64"])
+    df           = get_cached_df(state)
     target       = state["target"]
     problem_type = state["problem_type"]
     retry_count  = state.get("retry_count", 0)
 
     # ── Fix #6: enforce leakage — drop columns flagged by leakage_agent ───────
     leakage_report: dict = state.get("leakage_report") or {}
-    leaked_cols: set[str] = set(leakage_report.get("dropped_by_leakage", []))
+    user_kept_flagged_columns: set[str] = set(state.get("user_kept_flagged_columns") or [])
+    leaked_cols: set[str] = set(leakage_report.get("dropped_by_leakage", [])) - user_kept_flagged_columns
     preprocessing_decisions: dict = _sanitize(dict(state.get("preprocessing_decisions") or {}))
     # Also enforce any col with strategy="drop" from preprocessing decisions
     dropped_cols: set[str] = leaked_cols | {
         c for c, d in preprocessing_decisions.items()
-        if isinstance(d, dict) and d.get("strategy") == "drop"
+        if isinstance(d, dict) and d.get("strategy") == "drop" and c not in user_kept_flagged_columns
     }
     if dropped_cols:
         df = df.drop(columns=[c for c in dropped_cols if c in df.columns and c != target])
@@ -323,6 +345,9 @@ def feature_agent(state: PipelineState) -> dict:
         shap_imp = state.get("shap_importance") or []
         top_shap_from_last_run = [s["feature"] for s in shap_imp[:5] if "feature" in s]
 
+    # Build retry history context so agent knows what was tried in previous rounds
+    retry_history: list = list(state.get("retry_history") or [])
+
     retry_sections = []
     if retry_count > 0:
         agent_suggestion  = state.get("loop_suggestion", "")
@@ -331,6 +356,22 @@ def feature_agent(state: PipelineState) -> dict:
             f"\n\nRETRY #{retry_count} — previous features underperformed.\n"
             f"Agent suggestion: {agent_suggestion}\n"
         )
+        if retry_history:
+            history_lines = []
+            for h in retry_history[-3:]:
+                score_str = f"{h.get('score', 0):.4f}" if h.get('score') is not None else "N/A"
+                feats = h.get("features_tried", [])[:8]
+                breaches = h.get("threshold_breaches", [])
+                history_lines.append(
+                    f"  Round {h['round']}: verdict={h['verdict']}, "
+                    f"{h.get('primary_metric','score')}={score_str}, "
+                    f"model={h.get('model_tried','?')}, "
+                    f"features_tried={feats}, still_failing={breaches}"
+                )
+            retry_sections.append(
+                "Retry history (DO NOT repeat features or approaches that already failed):\n"
+                + "\n".join(history_lines) + "\n"
+            )
         if top_shap_from_last_run:
             retry_sections.append(
                 f"Top SHAP features from last run (bias toward these): {top_shap_from_last_run}\n"
@@ -353,15 +394,49 @@ def feature_agent(state: PipelineState) -> dict:
     numeric     = df.select_dtypes(include="number").columns.tolist()
     categorical = df.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
 
+    # Pull column descriptions — enables domain-aware feature proposals
+    col_descs: dict = state.get("column_descriptions") or {}
+    target_desc = col_descs.get(target, {}).get("meaning", "No description.")
+    col_desc_summary = {
+        col: col_descs.get(col, {}).get("meaning", "No description.")
+        for col in df.columns if col != target
+    }
+
+    # ── Statistical tests for LLM guidance ───────────────────────────────────
+    stat_test_summary: list[dict] = []
+    try:
+        from utils.statistical_tests import run_feature_target_tests, apply_bh_correction
+        raw_tests = run_feature_target_tests(df, target, problem_type, max_features=50)
+        corrected = apply_bh_correction(raw_tests, alpha=0.05)
+        stat_test_summary = [
+            {
+                "feature": r["feature"],
+                "effect_size": r.get("effect_size", 0.0),
+                "effect_interpretation": r.get("effect_interpretation", ""),
+                "p_value": r.get("p_value"),
+                "significant": r.get("significant_corrected", r.get("significant_raw", False)),
+                "nonlinear": r.get("nonlinear_signal", False),
+            }
+            for r in corrected
+            if "error" not in r
+        ][:20]  # top 20 by effect size
+    except Exception as _ste:
+        log.debug(f"Statistical tests failed: {_ste}")
+
     meta = {
-        "target": target, "problem_type": problem_type,
-        "numeric_columns": numeric, "categorical_columns": categorical,
+        "target": target,
+        "target_description": target_desc,
+        "problem_type": problem_type,
+        "numeric_columns": numeric,
+        "categorical_columns": categorical,
+        "column_descriptions": col_desc_summary,
         "shape": list(df.shape),
         "sample_row": _sanitize(df.dropna().iloc[0].to_dict()) if len(df.dropna()) > 0 else {},
         "retry_count": retry_count,
         "user_kept_features": user_kept_features,
         "user_custom_feature_names": [f["name"] for f in user_custom_features],
         "top_shap_features": top_shap_from_last_run,
+        "statistical_tests": stat_test_summary,  # effect sizes + significance for LLM
     }
 
     # ── LLM call with caching ─────────────────────────────────────────────────
@@ -386,30 +461,51 @@ def feature_agent(state: PipelineState) -> dict:
     reserved  = set(user_kept_features) | {f["name"] for f in user_custom_features}
     agent_proposals = [p for p in proposals if p.get("name") not in reserved]
 
-    # ── Advanced feature proposals: polynomial + target encoding ───────────────
+    # ── Advanced feature proposals: polynomial + target encoding + new types ────
     poly_proposals: list[dict] = []
     te_columns: list[str] = []
 
+    numeric_feats = [c for c in numeric if c != target]
+    cat_feats     = [c for c in categorical if c != target]
+
     if retry_count == 0 or "retry_features" in (state.get("loop_verdict") or ""):
-        # Polynomial interactions from top numeric cols
+        # 1. Polynomial interactions from top numeric cols
         try:
             poly_proposals = generate_polynomial_features(
-                df, [c for c in numeric if c != target], target, max_cols=6
+                df, numeric_feats, target, max_cols=6
             )
         except Exception as _silent_exc:
             log.warning("Silenced exception", extra={"error": str(_silent_exc)})
 
-        # Target encoding for high-cardinality categoricals
-        high_card_cats = [
-            c for c in categorical
-            if c != target and df[c].nunique() > 10
-        ]
+        # 2. Ratio features (a/b) — captures proportional relationships
+        try:
+            ratio_props = generate_ratio_features(df, numeric_feats, target, max_pairs=6)
+            poly_proposals.extend(ratio_props)
+        except Exception as _re:
+            log.debug(f"Ratio features failed: {_re}")
+
+        # 3. Frequency encoding for all categoricals
+        try:
+            freq_props = generate_frequency_features(df, cat_feats, max_cols=6)
+            poly_proposals.extend(freq_props)
+        except Exception as _fe:
+            log.debug(f"Frequency features failed: {_fe}")
+
+        # 4. KMeans cluster features (only on first run or retry_both)
+        if retry_count == 0 or state.get("loop_verdict") == "retry_both":
+            try:
+                cluster_props = generate_cluster_features(df, numeric_feats, n_clusters=5)
+                poly_proposals.extend(cluster_props)
+            except Exception as _ce:
+                log.debug(f"Cluster features failed: {_ce}")
+
+        # 5. Target encoding for high-cardinality categoricals
+        high_card_cats = [c for c in cat_feats if df[c].nunique() > 10]
         if high_card_cats:
             try:
                 df_with_te = generate_target_encoding(df, high_card_cats, target, problem_type)
                 te_cols = [c for c in df_with_te.columns if c.startswith("te_") and c not in df.columns]
                 te_columns = te_cols
-                # Convert to proposals so they show in UI
                 for c in te_cols[:4]:
                     poly_proposals.append({
                         "name":         c,
@@ -453,8 +549,8 @@ def feature_agent(state: PipelineState) -> dict:
         if series is not None:
             p["_computable"] = True
             if pd.api.types.is_numeric_dtype(df[target]):
-                corr = safe_corr(series, df[target])
-                p["_corr"] = round(float(corr), 4) if corr is not None else None
+                corr = series.corr(df[target])
+                p["_corr"] = round(float(corr), 4) if not np.isnan(corr) else None
                 # Block target-derived features (hidden leakage guard)
                 if p["_corr"] is not None and abs(p["_corr"]) >= TARGET_LEAKAGE_CORR_THRESHOLD:
                     p["_computable"] = False
@@ -568,15 +664,64 @@ def feature_agent(state: PipelineState) -> dict:
         "proposals_full":      enriched,
     })
 
+    # ── Second-pass: LLM sees real computed results and revises leakage flags ─
+    # Feed correlation, VIF, L1 selection results back to LLM so it can self-
+    # correct any proposals that turned out to compute badly.
+    computed_summary = []
+    for p in enriched:
+        if p.get("_computable"):
+            corr_s = f"corr={p['_corr']:.3f}" if p.get("_corr") is not None else "corr=n/a"
+            vif_s  = f"VIF={p['_vif']:.1f}"   if p.get("_vif")  is not None else "VIF=n/a"
+            l1_s   = "L1-pruned" if p.get("_l1_pruned") else "L1-kept"
+            leak_s = f"leakage_risk={p.get('leakage_risk','low')}"
+            computed_summary.append(
+                f"  {p['name']}: formula={p.get('formula','')[:60]}, "
+                f"{corr_s}, {vif_s}, {l1_s}, {leak_s}"
+            )
+        else:
+            computed_summary.append(f"  {p['name']}: NOT computable — {p.get('leakage_reason','?')}")
+
+    revision_prompt = (
+        "You proposed features that were computed on the real DataFrame. "
+        "Here are the ACTUAL results:\n"
+        + "\n".join(computed_summary)
+        + "\n\nFor each feature:\n"
+        "- If corr > 0.95 with target: mark leakage_risk=high (likely target-derived)\n"
+        "- If L1-pruned AND corr < 0.1: this feature adds no signal — note it\n"
+        "- If VIF > 10: high multicollinearity — note it\n"
+        "- Otherwise: confirm it is useful\n\n"
+        "Return ONLY valid JSON with updated leakage assessments, no markdown:\n"
+        '{"updates": {"<feature_name>": {"leakage_risk": "low|medium|high", '
+        '"leakage_reason": "<one sentence citing actual corr/VIF numbers>"}}}'
+    )
+
+    rev_result, _rev_err = call_llm_json(
+        api_key=api_key, model_name=model,
+        system_prompt="You are a feature engineering reviewer. Return only JSON.",
+        user_content=revision_prompt,
+        temperature=0.0, max_tokens=1000,
+    )
+
+    if rev_result and isinstance(rev_result.get("updates"), dict):
+        for feat_name, update in rev_result["updates"].items():
+            for p in enriched:
+                if p["name"] == feat_name:
+                    if "leakage_risk" in update:
+                        p["leakage_risk"] = update["leakage_risk"]
+                    if "leakage_reason" in update:
+                        p["leakage_reason"] = update["leakage_reason"]
+                    break
+
     return _sanitize({
         "feature_proposals":        enriched,
         "feature_strategy_summary": strategy_summary,
         "feature_analysis":         feature_analysis,
         "agent_messages": [
-            f"[Feature Agent] Proposed {len(enriched)} features{user_label} "
+            f"[Feature Agent v2] Proposed {len(enriched)} features{user_label} "
             f"({sum(1 for p in enriched if p['_computable'])} computable, "
             f"{len(auto_pruned)} L1-pruned). "
             f"SHAP feedback: {top_shap_from_last_run}. "
+            f"Second-pass revision: {'OK' if rev_result else 'skipped'}. "
             f"Strategy: {strategy_summary[:60]}…"
         ],
     })

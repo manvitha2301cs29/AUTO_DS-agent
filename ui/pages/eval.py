@@ -1,4 +1,4 @@
-"""ui/pages/eval.py — Phase 6: Evaluation page."""
+"""ui/pages/eval.py — Phase 7: Evaluation page."""
 from __future__ import annotations
 from typing import Any
 import pandas as pd
@@ -7,6 +7,7 @@ import streamlit as st
 from ui.components import alert, badge, metrics_row, b64_image
 from ui.graph_helpers import resume_graph_sync, safe_state, persist, fig_b64, get_state
 from ui.state_store import update_store
+from ui.workflow_controls import render_reopen_controls
 from utils.runtime import get_or_restore_runtime
 
 BAR_COLOURS = [
@@ -31,8 +32,20 @@ def page_eval(_rt):
         return
 
     if not s.get("eval_metrics"):
-        st.markdown(f'{badge("Phase 6")} <h1 style="display:inline;margin-left:.5rem;">Evaluation</h1>', unsafe_allow_html=True)
+        st.markdown(f'{badge("Phase 7")} <h1 style="display:inline;margin-left:.5rem;">Evaluation</h1>', unsafe_allow_html=True)
         st.caption("Run the evaluation agent to score your best model.")
+        render_reopen_controls(
+            tid=st.session_state.tid,
+            location="eval_page_pre_metrics",
+            controls=[
+                ("Reopen Model Training", "models", "models"),
+                ("Reopen Model Selection", "model_selection", "model_selection"),
+                ("Reopen Split Settings", "split", "split"),
+                ("Reopen Feature Choices", "features", "features"),
+                ("Reopen Leakage Review", "leakage", "eda"),
+                ("Reopen EDA Decisions", "eda", "eda"),
+            ],
+        )
         alert(f"Best model selected: <strong>{s.get('best_model_key')}</strong> — ready to evaluate.", "info")
         if st.button("Run Evaluation Agent", width="stretch"):
             tid = st.session_state.tid
@@ -79,8 +92,20 @@ def page_eval(_rt):
     prob_type   = s.get("problem_type", "classification")
     eval_report = s.get("eval_report", "")
 
-    st.markdown(f'{badge("Phase 6")} <h1 style="display:inline;margin-left:.5rem;">Evaluation</h1>', unsafe_allow_html=True)
+    st.markdown(f'{badge("Phase 7")} <h1 style="display:inline;margin-left:.5rem;">Evaluation</h1>', unsafe_allow_html=True)
     st.caption("Model performance, SHAP feature importance, and orchestrator verdict.")
+    render_reopen_controls(
+        tid=tid,
+        location="eval_page",
+        controls=[
+            ("Reopen Model Training", "models", "models"),
+            ("Reopen Model Selection", "model_selection", "model_selection"),
+            ("Reopen Split Settings", "split", "split"),
+            ("Reopen Feature Choices", "features", "features"),
+            ("Reopen Leakage Review", "leakage", "eda"),
+            ("Reopen EDA Decisions", "eda", "eda"),
+        ],
+    )
 
     v_icon, v_label, v_kind = VERDICT_META.get(verdict, ("?", verdict, "info"))
     alert(f"{v_icon} <strong>Orchestrator verdict: {v_label}</strong><br>{reasoning}", v_kind)
@@ -258,6 +283,124 @@ def page_eval(_rt):
                 if worst:
                     st.markdown("**Worst predictions (largest residuals)**")
                     st.dataframe(pd.DataFrame(worst), width="stretch", hide_index=True)
+
+    # ── Overfitting analysis ──────────────────────────────────────────────────
+    ov_analysis = s.get("overfitting_analysis") or s.get("eval_analysis", {}).get("overfitting_analysis", {})
+    if ov_analysis and "overall_severity" in ov_analysis:
+        sev_colour = {"none": "success", "mild": "info", "moderate": "warning", "severe": "error"}
+        sev = ov_analysis.get("overall_severity", "none")
+        with st.expander(f"📈 Overfitting Analysis — severity: {sev}", expanded=(sev in ("moderate", "severe"))):
+            alert(ov_analysis.get("verdict", ""), sev_colour.get(sev, "info"))
+            per_m = ov_analysis.get("per_metric_gaps", {})
+            if per_m:
+                rows = [
+                    {"Metric": m, "Train": v["train"], "Test": v["test"],
+                     "Gap": v["gap"], "Severity": v["severity"]}
+                    for m, v in per_m.items()
+                ]
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    # ── Learning curves ───────────────────────────────────────────────────────
+    lc = s.get("learning_curves") or s.get("eval_analysis", {}).get("learning_curves", {})
+    if lc and "train_sizes" in lc and not lc.get("error"):
+        with st.expander(f"📉 Learning Curves — {lc.get('verdict', 'N/A')} | data: {lc.get('data_sufficiency', 'N/A')}", expanded=False):
+            try:
+                import matplotlib
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt, base64, io as _bio
+
+                sizes  = lc["train_sizes"]
+                t_mean = lc["train_scores_mean"]
+                t_std  = lc["train_scores_std"]
+                v_mean = lc["val_scores_mean"]
+                v_std  = lc["val_scores_std"]
+                metric_label = lc.get("scoring_metric", "score")
+
+                fig, ax = plt.subplots(figsize=(8, 4))
+                ax.plot(sizes, t_mean, "o-", color="#c6f135", label="Train")
+                ax.fill_between(sizes,
+                                [m - s for m, s in zip(t_mean, t_std)],
+                                [m + s for m, s in zip(t_mean, t_std)],
+                                alpha=0.15, color="#c6f135")
+                ax.plot(sizes, v_mean, "o-", color="#60a5fa", label="Validation (CV)")
+                ax.fill_between(sizes,
+                                [m - s for m, s in zip(v_mean, v_std)],
+                                [m + s for m, s in zip(v_mean, v_std)],
+                                alpha=0.15, color="#60a5fa")
+                ax.set_xlabel("Training samples")
+                ax.set_ylabel(metric_label)
+                ax.set_title(f"Learning Curves — {lc.get('verdict', '')} (gap={lc.get('overfitting_gap', '?')})")
+                ax.legend(); ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
+                plt.tight_layout()
+                buf = _bio.BytesIO(); fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
+                plt.close(fig); buf.seek(0)
+                b64_image(base64.b64encode(buf.read()).decode(), "Learning curves")
+            except Exception as _e:
+                st.caption(f"Chart error: {_e}")
+            cols_lc = st.columns(3)
+            cols_lc[0].metric("Fit verdict",       lc.get("verdict", "—"))
+            cols_lc[1].metric("Data sufficiency",  lc.get("data_sufficiency", "—"))
+            cols_lc[2].metric("Train−Val gap",     lc.get("overfitting_gap", "—"))
+
+    # ── Subgroup analysis ─────────────────────────────────────────────────────
+    sg = s.get("subgroup_analysis") or s.get("eval_analysis", {}).get("subgroup_analysis", {})
+    high_disp = sg.get("high_disparity_features", []) if sg else []
+    if sg and sg.get("per_feature"):
+        expanded_sg = bool(high_disp)
+        label_sg = (
+            f"⚠️ Subgroup Analysis — High disparity on: {', '.join(high_disp)}"
+            if high_disp else "🔍 Subgroup Analysis"
+        )
+        with st.expander(label_sg, expanded=expanded_sg):
+            if high_disp:
+                alert(
+                    f"Performance disparity > 10pp detected for: <strong>{', '.join(high_disp)}</strong>. "
+                    "Review before deployment.",
+                    "warning",
+                )
+            primary_m = "f1_weighted" if prob_type == "classification" else "r2"
+            for feat, r in sg["per_feature"].items():
+                st.markdown(f"**`{feat}`** — range: `{r.get('performance_range', 0):.3f}` "
+                            f"({'⚠️ high disparity' if r.get('high_disparity') else 'ok'})")
+                rows = [
+                    {"Subgroup": g, "N": gv.get("n", "—"),
+                     primary_m: gv.get(primary_m, "—")}
+                    for g, gv in r.get("groups", {}).items()
+                ]
+                if rows:
+                    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    # ── Residual diagnostics (regression) ─────────────────────────────────────
+    rd = s.get("eval_analysis", {}).get("residual_diagnostics", {})
+    if rd and prob_type == "regression" and not rd.get("error"):
+        with st.expander("📐 Residual Diagnostics", expanded=False):
+            cols_rd = st.columns(3)
+            cols_rd[0].metric("Mean residual",    f"{rd.get('mean_residual', 0):.4f}")
+            cols_rd[1].metric("Std residual",      f"{rd.get('std_residual', 0):.4f}")
+            cols_rd[2].metric("P95 |error|",       f"{rd.get('p95_abs_residual', 0):.4f}")
+            norm  = rd.get("normality", {})
+            hsc   = rd.get("heteroscedasticity", {})
+            bias  = rd.get("bias", {})
+            if norm.get("interpretation"):
+                st.caption(f"Normality: {norm['interpretation']} (Shapiro p={norm.get('p_value', '?')})")
+            if hsc.get("interpretation"):
+                icon = "⚠️" if hsc.get("present") else "✅"
+                st.caption(f"{icon} {hsc['interpretation']}")
+            if bias.get("interpretation"):
+                icon = "⚠️" if bias.get("significant_bias") else "✅"
+                st.caption(f"{icon} {bias['interpretation']}")
+
+    # ── Model card ────────────────────────────────────────────────────────────
+    model_card = s.get("model_card") or s.get("eval_analysis", {}).get("model_card", "")
+    if model_card:
+        with st.expander("📋 Model Card", expanded=False):
+            st.markdown(model_card)
+            st.download_button(
+                "⬇️ Download Model Card (.md)",
+                data=model_card,
+                file_name=f"model_card_{s.get('best_model_key', 'model')}.md",
+                mime="text/markdown",
+            )
 
     # ── v5: Retrain alert ──────────────────────────────────────────────────────
     retrain_alert = s.get("eval_analysis", {}).get("retrain_alert", "")

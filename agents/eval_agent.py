@@ -64,20 +64,31 @@ from utils.model_calibration import (
     compute_calibration_metrics,
     compute_prediction_confidence,
 )
+from utils.model_diagnostics import (
+    compute_learning_curves,
+    analyze_overfitting,
+    compute_residual_diagnostics,
+    analyze_subgroups,
+    compute_prediction_intervals,
+    generate_model_card,
+)
 
 
 SYSTEM_PROMPT = """\
-You are a senior data scientist writing a model evaluation report for a non-technical audience.
+You are a senior data scientist at Google writing a model evaluation report.
 
-Given metrics, confidence intervals, calibration stats, and top SHAP features, write a
-concise 3-4 paragraph analysis:
-1. How well the model performed and what the numbers mean in plain English.
-2. Overfitting check: compare train_metrics vs test metrics — flag any large gap.
-3. Which features matter most and what that implies about the problem domain.
-4. Calibration quality — are the model's probability estimates trustworthy?
-5. Caveats, limitations, and concrete next steps.
+Given: test metrics, confidence intervals, train metrics (overfitting check), calibration,
+top SHAP features, overfitting analysis, learning curve verdict, and subgroup analysis.
 
-Write in flowing prose. No bullet points. Be specific about the numbers.
+Write a concise 4-5 paragraph analysis covering ALL of:
+1. Overall performance — what the primary metric means in plain English; reference CI.
+2. Overfitting — compare train vs test metrics explicitly; cite severity (none/mild/moderate/severe).
+3. Learning curve insight — is more data likely to help? Does the model underfit or overfit?
+4. Top features and what their SHAP importance implies about the problem.
+5. Subgroup risks — mention any high-disparity subgroups found; calibration quality.
+6. Concrete next steps ranked by expected impact.
+
+Be specific about all numbers. No bullet points. Flowing prose. One recommendation per paragraph.
 """
 
 _TREE_MODELS   = ("RandomForest", "GradientBoosting", "XGB", "LGB", "LGBM", "DecisionTree", "ExtraTrees", "HistGradient")
@@ -394,6 +405,12 @@ def eval_agent(state: PipelineState) -> dict:
         "n_test_samples":        int(len(y_test)),
         "drift_severity":        drift_report.get("overall_severity", "unknown"),
         "baseline_score":        state.get("_baseline_score"),
+        # v5.2 additions for richer LLM analysis
+        "overfitting_analysis":  overfitting_analysis,
+        "learning_curve_verdict": learning_curves.get("verdict", "unknown"),
+        "learning_curve_data_sufficiency": learning_curves.get("data_sufficiency", "unknown"),
+        "high_disparity_subgroups": subgroup_analysis.get("high_disparity_features", []),
+        "residual_diagnostics":  residual_diagnostics if problem_type == "regression" else {},
     }
 
     # Fix #10: Use stream_llm_text so the UI can display tokens live.
@@ -510,6 +527,72 @@ def eval_agent(state: PipelineState) -> dict:
     except Exception as e:
         log.warning(f"Error analysis failed: {e}")
 
+    # ── Learning curves (bias/variance diagnosis) ─────────────────────────────
+    learning_curves: dict = {}
+    if X_train_t is not None and y_train is not None and retry_count == 0:
+        try:
+            learning_curves = compute_learning_curves(
+                best_model, X_train_t, y_train,
+                problem_type=problem_type, cv=3, n_points=7,
+                max_samples=20_000,
+            )
+            log.info("Learning curves computed", extra={"verdict": learning_curves.get("verdict")})
+        except Exception as _e:
+            log.debug(f"Learning curves failed: {_e}")
+
+    # ── Overfitting analysis ──────────────────────────────────────────────────
+    overfitting_analysis: dict = {}
+    if train_metrics:
+        try:
+            overfitting_analysis = analyze_overfitting(train_metrics, metrics, problem_type)
+        except Exception as _e:
+            log.debug(f"Overfitting analysis failed: {_e}")
+
+    # ── Residual diagnostics (regression only) ─────────────────────────────────
+    residual_diagnostics: dict = {}
+    if problem_type == "regression":
+        try:
+            residual_diagnostics = compute_residual_diagnostics(y_test, y_pred)
+        except Exception as _e:
+            log.debug(f"Residual diagnostics failed: {_e}")
+
+    # ── Subgroup analysis ─────────────────────────────────────────────────────
+    subgroup_analysis: dict = {}
+    try:
+        top_feat_names = [s["feature"] for s in shap_importance[:6] if "feature" in s]
+        X_test_df = pd.DataFrame(
+            X_test_t, columns=feature_names[:X_test_t.shape[1]]
+        )
+        subgroup_analysis = analyze_subgroups(
+            y_true=y_test,
+            y_pred=y_pred,
+            X_df=X_test_df,
+            problem_type=problem_type,
+            top_features=top_feat_names or None,
+            n_quantiles=4,
+            max_features=5,
+        )
+        if subgroup_analysis.get("high_disparity_features"):
+            log.info(
+                "High subgroup disparity",
+                extra={"features": subgroup_analysis["high_disparity_features"]},
+            )
+    except Exception as _e:
+        log.debug(f"Subgroup analysis failed: {_e}")
+
+    # ── Prediction intervals (regression, needs calibration set) ─────────────
+    prediction_intervals: dict = {}
+    if problem_type == "regression":
+        X_cal_t  = _as_numpy_matrix(rt.get("X_cal_t")) if rt.get("X_cal_t") is not None else None
+        y_cal    = _as_numpy_vector(rt.get("y_cal"))   if rt.get("y_cal")   is not None else None
+        if X_cal_t is not None and y_cal is not None and len(X_cal_t) >= 20:
+            try:
+                prediction_intervals = compute_prediction_intervals(
+                    best_model, X_cal_t, y_cal, X_test_t, alpha=0.10
+                )
+            except Exception as _e:
+                log.debug(f"Prediction intervals failed: {_e}")
+
     # ── NEW v5: Fairness checks ────────────────────────────────────────────────
     fairness_report: dict = {}
     if cfg("evaluation.fairness_enabled", default=False):
@@ -545,6 +628,24 @@ def eval_agent(state: PipelineState) -> dict:
         except Exception as e:
             log.debug(f"Drift monitor failed: {e}")
 
+    # ── Model card ────────────────────────────────────────────────────────────
+    model_card: str = ""
+    try:
+        model_card = generate_model_card(
+            state=dict(state),
+            eval_analysis={
+                "metrics": {k: v for k, v in metrics.items() if k != "confusion_matrix"},
+                "metric_confidence_intervals": ci,
+                "top_10_features": shap_importance[:10],
+                "drift_report": drift_report,
+            },
+            overfitting=overfitting_analysis or None,
+            learning_curves=learning_curves or None,
+            subgroups=subgroup_analysis or None,
+        )
+    except Exception as _e:
+        log.debug(f"Model card generation failed: {_e}")
+
     # ── NEW v5: MLflow logging ─────────────────────────────────────────────────
     try:
         tracker.log_pipeline_run(
@@ -579,6 +680,13 @@ def eval_agent(state: PipelineState) -> dict:
         "cv_score_at_training":        state.get("best_cv_score"),
         "best_params":                 state.get("best_params", {}),
         "baseline_score":              state.get("_baseline_score"),
+        # v5.2 Google-level additions
+        "learning_curves":             learning_curves,
+        "overfitting_analysis":        overfitting_analysis,
+        "residual_diagnostics":        residual_diagnostics,
+        "subgroup_analysis":           subgroup_analysis,
+        "prediction_intervals":        prediction_intervals,
+        "model_card":                  model_card,
     }
 
     msgs = [
@@ -600,4 +708,9 @@ def eval_agent(state: PipelineState) -> dict:
         # v4 Fix #7: surface top SHAP features for orchestrator retry loop
         "top_shap_features":   [s["feature"] for s in shap_importance[:10] if "feature" in s],
         "agent_messages":      msgs,
+        # v5.2 Google-level additions surfaced at top level for UI consumption
+        "model_card":          model_card,
+        "learning_curves":     learning_curves,
+        "overfitting_analysis": overfitting_analysis,
+        "subgroup_analysis":   subgroup_analysis,
     }
