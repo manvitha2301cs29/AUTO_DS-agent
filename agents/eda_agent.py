@@ -57,14 +57,19 @@ def compute_imbalance_analysis(df: pd.DataFrame, target: str, problem_type: str)
     if n_classes < 2:
         return {"n_classes": n_classes, "class_distribution": class_dist,
                 "imbalance_ratio": None, "severity": "single_class"}
-    ratio = round(int(counts.iloc[0]) / max(int(counts.iloc[-1]), 1), 2)
+    min_count = int(counts.iloc[-1])
+    ratio = round(int(counts.iloc[0]) / max(min_count, 1), 2)
     severity = ("severe" if ratio >= 10 else "moderate" if ratio >= 4
                 else "mild" if ratio >= 1.5 else "balanced")
+    # Stratified split requires at least 2 samples per class
+    stratified_feasible = min_count >= 2
     return {
         "n_classes": n_classes, "class_distribution": class_dist,
         "imbalance_ratio": ratio, "severity": severity,
         "majority_class": str(counts.index[0]), "minority_class": str(counts.index[-1]),
-        "minority_pct": round(int(counts.iloc[-1]) / total * 100, 2),
+        "minority_pct": round(min_count / total * 100, 2),
+        "min_class_count": min_count,
+        "stratified_feasible": stratified_feasible,
         "n_samples": total,
     }
 
@@ -75,9 +80,35 @@ def rule_based_imbalance_recommendations(imbalance: dict, problem_type: str) -> 
                 "recommended_loss": "mse", "loss_rationale": "MSE is the standard regression loss.",
                 "class_weight": None, "smote_recommended": False,
                 "imbalance_handling_summary": "Regression — no imbalance handling needed."}
-    severity = imbalance.get("severity", "balanced")
-    ratio    = imbalance.get("imbalance_ratio") or 1.0
-    base     = {"recommended_split": "stratified", "class_weight": None, "smote_recommended": False}
+    severity           = imbalance.get("severity", "balanced")
+    ratio              = imbalance.get("imbalance_ratio") or 1.0
+    n_classes          = imbalance.get("n_classes", 2)
+    min_class_count    = imbalance.get("min_class_count", 2)
+    stratified_feasible = imbalance.get("stratified_feasible", True)
+
+    # When stratified split is impossible (any class has < 2 members), use standard
+    if not stratified_feasible:
+        loss = ("focal_loss" if severity == "severe"
+                else "weighted_cross_entropy" if severity in ("moderate", "mild")
+                else "cross_entropy")
+        cw   = "balanced" if severity != "balanced" else None
+        return {
+            "recommended_split": "standard",
+            "split_rationale":   (
+                f"Stratified split requires ≥2 samples per class, but {n_classes} unique classes exist "
+                f"with some having only {min_class_count} sample(s). Using standard random split."
+            ),
+            "recommended_loss":  loss,
+            "loss_rationale":    f"Class imbalance severity={severity} (ratio {ratio:.1f}:1) — {loss} recommended.",
+            "class_weight":      cw,
+            "smote_recommended": False,
+            "imbalance_handling_summary": (
+                f"{n_classes} classes, min_count={min_class_count}. "
+                f"Standard split (stratified not feasible) + {loss}."
+            ),
+        }
+
+    base = {"recommended_split": "stratified", "class_weight": None, "smote_recommended": False}
     if severity == "balanced":
         return {**base, "split_rationale": "Stratified preserves class proportions.",
                 "recommended_loss": "cross_entropy",
@@ -230,10 +261,19 @@ STATISTICAL SIGNIFICANCE:
 - Flag features with |r| > 0.85 to another feature as multicollinearity risk
 
 IMBALANCE recommendations for classification (use ACTUAL ratio from output):
+  First check: is stratified split FEASIBLE? It requires ≥2 samples per class.
+  If ANY class has < 2 samples OR n_classes > n_rows/5 → recommended_split = "standard"
+  Otherwise use ratio-based rules:
   severe   (≥10:1):  focal_loss + stratified + class_weight=balanced + smote_recommended=true
   moderate (4-10:1): weighted_cross_entropy + stratified + class_weight=balanced + smote_recommended=true
   mild     (1.5-4:1): weighted_cross_entropy + stratified + class_weight=balanced
   balanced  (<1.5:1): cross_entropy + stratified
+
+COLUMN KEEP/REMOVE: Use BOTH the computed EDA statistics AND the column descriptions from the ingest page.
+  - Column descriptions reveal semantic meaning (e.g., "derived from target", "post-event measurement", "identifier")
+  - If description says a column derives from or encodes the target → drop regardless of MI score
+  - If description says it is a meaningful business predictor even with low MI → keep_as_is with note
+  - Combine the WHY (description) with the WHAT (EDA numbers) in every rationale
 
 Return ONLY valid JSON — no markdown, no code fences:
 {
@@ -476,6 +516,9 @@ def eda_agent(state: PipelineState) -> dict:
         "identifier_like_drop_columns": list(id_drops.keys()),
         "decisions_summary":   {col: d.get("strategy") for col, d in decisions.items()},
         "decisions_full":      decisions,
+        "high_signal_features":     result.get("high_signal_features", []),
+        "low_signal_features":      result.get("low_signal_features", []),
+        "multicollinearity_pairs":  result.get("multicollinearity_pairs", []),
         "imbalance_analysis":  imbalance,
         "imbalance_recommendations": merged_recs,
         # Transparency: code-execution loop metadata

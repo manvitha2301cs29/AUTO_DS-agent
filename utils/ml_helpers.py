@@ -22,7 +22,6 @@ from sklearn.metrics import f1_score, r2_score
 from sklearn.model_selection import GroupShuffleSplit, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, LabelEncoder, OneHotEncoder, StandardScaler
-from utils.stats_safety import clean_numeric_frame_for_corr
 
 GLOBAL_SEED = 42
 
@@ -470,10 +469,7 @@ def _plot_box_plots(X_numeric: pd.DataFrame, y_train, problem_type: str) -> str:
 
 def _plot_correlation_heatmap(X_numeric: pd.DataFrame) -> str:
     _apply_theme()
-    numeric = clean_numeric_frame_for_corr(X_numeric)
-    if numeric.shape[1] < 2:
-        return ""
-    corr = numeric.corr(numeric_only=True)
+    corr = X_numeric.corr(numeric_only=True)
     n = len(corr)
     side = max(6, min(n * 0.7, 20))
     fig, ax = plt.subplots(figsize=(side, side * 0.85))
@@ -760,7 +756,11 @@ def _group_split(X, y, group_col, test_size, random_seed):
 
 
 def _stratified_split(X, y, test_size, random_seed):
-    return train_test_split(X, y, test_size=test_size, random_state=random_seed, stratify=y)
+    try:
+        return train_test_split(X, y, test_size=test_size, random_state=random_seed, stratify=y)
+    except ValueError:
+        # Fallback when classes have too few members for stratified sampling
+        return train_test_split(X, y, test_size=test_size, random_state=random_seed)
 
 
 def execute_split(
