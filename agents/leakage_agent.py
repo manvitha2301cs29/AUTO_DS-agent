@@ -153,6 +153,9 @@ Print a clear summary per column. Store findings in result dict with these keys:
 
 All result values must be JSON-serialisable (use float(), int(), .tolist()).
 FORBIDDEN: os, sys, subprocess, open(), exec(), eval(), __import__()
+COLUMN FILTERING: NEVER use list.remove() to exclude columns — it raises ValueError if the
+item is absent. Always use list comprehension:
+  feature_cols = [c for c in df.columns if c != target]
 Return ONLY Python code — no markdown fences, no explanations.
 """
 

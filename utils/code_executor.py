@@ -201,6 +201,22 @@ def _build_namespace(df: pd.DataFrame, extra: dict | None = None) -> dict:
     return ns
 
 
+def _patch_list_remove(code: str) -> str:
+    """
+    Replace bare `<var>.remove(<item>)` calls with a safe guard so LLM-generated
+    code never crashes with 'list.remove(x): x not in list'.
+    Only rewrites standalone statement lines, not inline expressions.
+    """
+    import re
+    patched = re.sub(
+        r'^(\s*)(\w+)\.remove\((.+?)\)\s*$',
+        r'\1if \3 in \2: \2.remove(\3)',
+        code,
+        flags=re.MULTILINE,
+    )
+    return patched
+
+
 def run_code(
     code: str,
     df: pd.DataFrame,
@@ -220,6 +236,7 @@ def run_code(
         ExecutionResult with stdout, result dict, and any error traceback.
     """
     code = textwrap.dedent(code).strip()
+    code = _patch_list_remove(code)
     ns   = _build_namespace(df, extra_vars)
 
     stdout_buf = io.StringIO()

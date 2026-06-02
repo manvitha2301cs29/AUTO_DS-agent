@@ -184,6 +184,7 @@ def auto_dataset_insights(df: pd.DataFrame, target: str, problem_type: str | Non
     imbalance_ratio = None
     recommended_problem_type = problem_type
     likely_multi_label = False
+    likely_ordinal = False
 
     if problem_type == "classification":
         counts = y.value_counts(dropna=False)
@@ -192,6 +193,7 @@ def auto_dataset_insights(df: pd.DataFrame, target: str, problem_type: str | Non
         if pd.api.types.is_integer_dtype(y) and 3 <= y.nunique(dropna=True) <= 10:
             vals = sorted(int(v) for v in y.dropna().unique().tolist())
             if vals == list(range(vals[0], vals[-1] + 1)):
+                likely_ordinal = True
                 type_issues.append("Target appears ordinal.")
         joined = y.dropna().astype(str)
         likely_multi_label = bool((joined.str.contains(",") | joined.str.contains(";")).mean() > 0.2)
@@ -211,6 +213,8 @@ def auto_dataset_insights(df: pd.DataFrame, target: str, problem_type: str | Non
         "type_issues": type_issues,
         "imbalance_ratio": imbalance_ratio,
         "recommended_problem_type": recommended_problem_type,
+        "likely_ordinal": likely_ordinal,
+        "likely_multi_label": likely_multi_label,
     }
 
 

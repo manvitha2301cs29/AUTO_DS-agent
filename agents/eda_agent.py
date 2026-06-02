@@ -201,6 +201,9 @@ SERIALISATION: All result values MUST be JSON-serialisable. Convert:
 FORBIDDEN: os, sys, subprocess, socket, requests, open(), exec(), eval(), __import__()
 NUMPY COMPAT: NEVER use np.object, np.bool, np.int, np.float, np.complex, np.str.
 Use Python builtins: object, bool, int, float. Use np.float64, np.int64 if needed.
+COLUMN FILTERING: NEVER use list.remove() to exclude columns — it raises ValueError if the
+item is absent. Always use list comprehension:
+  feature_cols = [c for c in df.columns if c != target]
 
 Return ONLY valid Python code — no markdown fences, no explanations.
 """
