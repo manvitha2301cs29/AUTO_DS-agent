@@ -278,7 +278,7 @@ def ensemble_agent(state: PipelineState) -> dict:
             log.warning("Ensemble metric re-evaluation failed", extra={"error": str(_e)})
 
     ensemble_report = {
-        "base_models":         [r["model_key"] for r in sorted_results],
+        "base_models":         [r.get("model_key", "unknown") for r in sorted_results],
         "n_base_models":       len(estimators),
         "ensemble_results":    results,
         "winner":              best_ensemble_name or "none_beat_baseline",

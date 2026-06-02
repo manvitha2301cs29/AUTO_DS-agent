@@ -1023,10 +1023,13 @@ def model_agent(state: PipelineState) -> dict:
             f"Model Agent is missing required runtime objects: {', '.join(missing)}.",
             stage="llm_recommendation",
         )
-        return {"agent_messages": [
-            f"[Model Agent] ❌ Missing runtime objects: {missing}. "
-            "Please go back to the Split phase and re-apply the split."
-        ]}
+        return {
+            "_agent_error": True,
+            "agent_messages": [
+                f"[Model Agent] ❌ Missing runtime objects: {missing}. "
+                "Please go back to the Split phase and re-apply the split."
+            ],
+        }
 
     X_train_t     = _as_numpy_matrix(rt["X_train_t"])
     X_test_t      = _as_numpy_matrix(rt["X_test_t"])

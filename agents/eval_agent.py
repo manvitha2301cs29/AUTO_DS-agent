@@ -392,40 +392,6 @@ def eval_agent(state: PipelineState) -> dict:
         except Exception as _silent_exc:
             log.warning("Silenced exception", extra={"error": str(_silent_exc)})
 
-    # ── LLM report ────────────────────────────────────────────────────────────
-    payload = {
-        "model_key":             state.get("best_model_key", "unknown"),
-        "problem_type":          problem_type,
-        "metrics":               {k: v for k, v in metrics.items() if k != "confusion_matrix"},
-        "train_metrics":         train_metrics,
-        "metric_ci":             ci,
-        "calibration_metrics":   calibration_metrics,
-        "prediction_confidence": confidence_summary,
-        "top_features":          shap_importance[:10],
-        "n_test_samples":        int(len(y_test)),
-        "drift_severity":        drift_report.get("overall_severity", "unknown"),
-        "baseline_score":        state.get("_baseline_score"),
-        # v5.2 additions for richer LLM analysis
-        "overfitting_analysis":  overfitting_analysis,
-        "learning_curve_verdict": learning_curves.get("verdict", "unknown"),
-        "learning_curve_data_sufficiency": learning_curves.get("data_sufficiency", "unknown"),
-        "high_disparity_subgroups": subgroup_analysis.get("high_disparity_features", []),
-        "residual_diagnostics":  residual_diagnostics if problem_type == "regression" else {},
-    }
-
-    # Fix #10: Use stream_llm_text so the UI can display tokens live.
-    # In the agent (non-UI context) we collect all chunks into a single string.
-    # The Streamlit eval page re-streams from state if report is not yet set.
-    try:
-        report = "".join(stream_llm_text(
-            api_key=api_key, model_name=model_name,
-            system_prompt=SYSTEM_PROMPT,
-            user_content=json.dumps(payload, indent=2),
-            temperature=0.2, max_tokens=900,
-        ))
-    except Exception as exc:
-        report = f"Report generation failed: {exc}"
-
     primary_key = "f1_weighted" if problem_type == "classification" else "r2"
     pval = metrics.get(primary_key)
     metric_str = f"{primary_key}={pval:.4f}" if isinstance(pval, float) else f"{primary_key}=N/A"
@@ -579,6 +545,36 @@ def eval_agent(state: PipelineState) -> dict:
             )
     except Exception as _e:
         log.debug(f"Subgroup analysis failed: {_e}")
+
+    # ── LLM report (placed here so all v5.2 analysis vars are available) ──────
+    payload = {
+        "model_key":             state.get("best_model_key", "unknown"),
+        "problem_type":          problem_type,
+        "metrics":               {k: v for k, v in metrics.items() if k != "confusion_matrix"},
+        "train_metrics":         train_metrics,
+        "metric_ci":             ci,
+        "calibration_metrics":   calibration_metrics,
+        "prediction_confidence": confidence_summary,
+        "top_features":          shap_importance[:10],
+        "n_test_samples":        int(len(y_test)),
+        "drift_severity":        drift_report.get("overall_severity", "unknown"),
+        "baseline_score":        state.get("_baseline_score"),
+        "overfitting_analysis":  overfitting_analysis,
+        "learning_curve_verdict": learning_curves.get("verdict", "unknown"),
+        "learning_curve_data_sufficiency": learning_curves.get("data_sufficiency", "unknown"),
+        "high_disparity_subgroups": subgroup_analysis.get("high_disparity_features", []),
+        "residual_diagnostics":  residual_diagnostics if problem_type == "regression" else {},
+    }
+
+    try:
+        report = "".join(stream_llm_text(
+            api_key=api_key, model_name=model_name,
+            system_prompt=SYSTEM_PROMPT,
+            user_content=json.dumps(payload, indent=2),
+            temperature=0.2, max_tokens=900,
+        ))
+    except Exception as exc:
+        report = f"Report generation failed: {exc}"
 
     # ── Prediction intervals (regression, needs calibration set) ─────────────
     prediction_intervals: dict = {}
