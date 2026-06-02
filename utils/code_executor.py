@@ -217,6 +217,54 @@ def _patch_list_remove(code: str) -> str:
     return patched
 
 
+def _fix_bracket_mismatches(code: str) -> str:
+    """Fix closing bracket mismatches in LLM-generated code (e.g. '}' closing a '(').
+
+    Uses tokenize so string/comment content is never touched.
+    Returns the original code unchanged if tokenizing fails.
+    """
+    import tokenize as _tok
+    import io as _io
+    import token as _tkn
+
+    _MATCH   = {'(': ')', '[': ']', '{': '}'}
+    _OPENERS = set('([{')
+    _CLOSERS = set(')]}')
+
+    try:
+        toks = list(_tok.generate_tokens(_io.StringIO(code).readline))
+    except _tok.TokenError:
+        return code
+
+    stack: list[tuple[int, str]] = []  # (token_idx, expected_closer)
+    fixes: dict[int, str] = {}
+
+    for i, t in enumerate(toks):
+        if t.type == _tkn.OP:
+            if t.string in _OPENERS:
+                stack.append((i, _MATCH[t.string]))
+            elif t.string in _CLOSERS:
+                if stack:
+                    _, expected = stack[-1]
+                    if t.string == expected:
+                        stack.pop()
+                    else:
+                        # mismatch — replace with what the opener demands
+                        stack.pop()
+                        fixes[i] = expected
+
+    if not fixes:
+        return code
+
+    lines = code.splitlines(keepends=True)
+    for i in sorted(fixes.keys(), reverse=True):
+        t = toks[i]
+        row, col = t.start  # row is 1-based, col is 0-based
+        line = lines[row - 1]
+        lines[row - 1] = line[:col] + fixes[i] + line[col + 1:]
+    return "".join(lines)
+
+
 def run_code(
     code: str,
     df: pd.DataFrame,
@@ -237,6 +285,7 @@ def run_code(
     """
     code = textwrap.dedent(code).strip()
     code = _patch_list_remove(code)
+    code = _fix_bracket_mismatches(code)
     ns   = _build_namespace(df, extra_vars)
 
     stdout_buf = io.StringIO()
