@@ -228,6 +228,19 @@ CRITICAL — COMMON CRASH FIXES (violating any of these causes the 3 rounds to f
      num_df = df.select_dtypes(include='number')
      corr_matrix = num_df.corr()
 
+4. df[col].std() / df[col].mean() / df[col].skew() — raise ValueError on object/string columns.
+   ALWAYS restrict aggregate stats to numeric columns only:
+     zero_variance_cols = [c for c in df.select_dtypes(include='number').columns if df[c].std() == 0]
+   For data-quality loops over ALL columns, guard with dtype check:
+     for col in df.columns:
+         if pd.api.types.is_numeric_dtype(df[col]):
+             ... df[col].std() ...   # safe
+         else:
+             ... df[col].nunique() ...  # safe for categoricals
+
+5. scipy.stats.ttest_ind with NaN — always drop NaN before t-tests:
+     t_stat, p = scipy.stats.ttest_ind(class_0.dropna(), class_1.dropna(), equal_var=False)
+
 Return ONLY valid Python code — no markdown fences, no explanations.
 """
 

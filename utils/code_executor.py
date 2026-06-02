@@ -196,9 +196,61 @@ def _build_namespace(df: pd.DataFrame, extra: dict | None = None) -> dict:
         except ImportError:
             pass
 
+    # Inject commonly-used sklearn callables as bare names so LLM-generated
+    # code can call them without an explicit import (the prompt advertises them
+    # as directly available and LLMs skip the import statement).
+    try:
+        from sklearn.feature_selection import mutual_info_classif, mutual_info_regression
+        from sklearn.preprocessing import LabelEncoder, StandardScaler, RobustScaler
+        ns["mutual_info_classif"]   = mutual_info_classif
+        ns["mutual_info_regression"] = mutual_info_regression
+        ns["LabelEncoder"]   = LabelEncoder
+        ns["StandardScaler"] = StandardScaler
+        ns["RobustScaler"]   = RobustScaler
+    except ImportError:
+        pass
+
     if extra:
         ns.update(extra)
     return ns
+
+
+def _patch_numeric_iter(code: str) -> str:
+    """
+    Rewrite list comprehensions that iterate over df.columns and apply numeric
+    aggregates (.std, .mean, .var, .skew, .kurtosis) — these crash on object/string
+    columns.  Replace df.columns with df.select_dtypes(include='number').columns
+    when the comprehension body calls a numeric-only stat on each column.
+
+    Handles both inline comprehension form and for-loop form.
+    """
+    import re
+    _NUMERIC_AGG = r"\.(?:std|mean|var|skew|kurtosis|sum|min|max|quantile)\s*\("
+
+    def _replace_columns(m: re.Match) -> str:
+        # Only replace if the right-hand side (the body) contains a numeric agg call
+        body = m.group(0)
+        if re.search(_NUMERIC_AGG, body):
+            return body.replace("df.columns", 'df.select_dtypes(include="number").columns', 1)
+        return body
+
+    # Match list-comp / generator patterns: [... for VAR in df.columns ...]
+    code = re.sub(
+        r'\[.+?for\s+\w+\s+in\s+df\.columns.+?\]',
+        _replace_columns,
+        code,
+        flags=re.DOTALL,
+    )
+    # Match standalone for-loops: for VAR in df.columns:
+    # followed within a few lines by a numeric agg — conservative: only rewrite
+    # when the loop condition (same line as for) contains a numeric agg.
+    code = re.sub(
+        r'(for\s+\w+\s+in\s+df\.columns\b.*?' + _NUMERIC_AGG + r')',
+        lambda m: m.group(0).replace("df.columns", 'df.select_dtypes(include="number").columns', 1),
+        code,
+        flags=re.DOTALL,
+    )
+    return code
 
 
 def _patch_list_remove(code: str) -> str:
@@ -285,6 +337,7 @@ def run_code(
     """
     code = textwrap.dedent(code).strip()
     code = _patch_list_remove(code)
+    code = _patch_numeric_iter(code)
     code = _fix_bracket_mismatches(code)
     ns   = _build_namespace(df, extra_vars)
 
