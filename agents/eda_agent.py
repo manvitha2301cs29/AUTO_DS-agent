@@ -205,6 +205,29 @@ COLUMN FILTERING: NEVER use list.remove() to exclude columns — it raises Value
 item is absent. Always use list comprehension:
   feature_cols = [c for c in df.columns if c != target]
 
+CRITICAL — COMMON CRASH FIXES (violating any of these causes the 3 rounds to fail):
+
+1. pearsonr / pointbiserialr — arrays MUST have equal length.
+   ALWAYS build a joint non-null mask; NEVER call .dropna() on each series independently:
+     mask = df[col].notna() & df[target].notna()
+     x = df.loc[mask, col].values
+     y = df.loc[mask, target].values
+     stat, pval = scipy_stats.pearsonr(x, y)
+
+2. mutual_info_classif / mutual_info_regression — input X must be fully numeric, no NaNs.
+   Label-encode every categorical column before building X; fill numeric NaNs with median:
+     from sklearn.preprocessing import LabelEncoder
+     X_mi = df[feature_cols].copy()
+     for c in X_mi.columns:
+         if X_mi[c].dtype == object or str(X_mi[c].dtype) == 'category':
+             X_mi[c] = LabelEncoder().fit_transform(X_mi[c].astype(str))
+         X_mi[c] = X_mi[c].fillna(X_mi[c].median() if pd.api.types.is_numeric_dtype(X_mi[c]) else 0)
+     X_mi = X_mi.values
+
+3. df.corr() — ALWAYS filter to numeric columns first; calling it on mixed-type DataFrames crashes:
+     num_df = df.select_dtypes(include='number')
+     corr_matrix = num_df.corr()
+
 Return ONLY valid Python code — no markdown fences, no explanations.
 """
 
