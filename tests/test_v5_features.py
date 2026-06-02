@@ -307,7 +307,7 @@ class TestStateStore:
     def test_app_state_defaults(self):
         from ui.state_store import AppState
         s = AppState()
-        assert s.phase == "ingest"
+        assert s.phase == "fusion"
         assert s.tid is None
         assert isinstance(s.pipeline_state, dict)
         assert isinstance(s.progress, dict)
@@ -505,5 +505,71 @@ class TestLeakageAgentTargetDerivedDrop:
         report = result["leakage_report"]
         assert decisions["Yield_ton_per_hec"]["strategy"] == "drop"
         assert "yield-per-area" in decisions["Yield_ton_per_hec"]["rationale"]
+        assert decisions["Yield_ton_per_hec"]["previous_strategy"] == "keep_as_is"
         assert "Yield_ton_per_hec" in report["target_derived_columns"]
         assert "Yield_ton_per_hec" in report["dropped_by_leakage"]
+
+
+class TestLeakageOverrideKeepFlaggedColumns:
+
+    def test_feature_agent_honors_user_kept_flagged_columns(self):
+        from agents.feature_agent import feature_agent
+        from utils.serialization import df_to_b64
+
+        df = pd.DataFrame({
+            "num_a": [1.0, 2.0, 3.0, 4.0, 5.0],
+            "num_b": [10.0, 9.0, 8.0, 7.0, 6.0],
+            "target": [0.0, 1.0, 0.0, 1.0, 0.0],
+        })
+        state = {
+            "df_parquet_b64": df_to_b64(df),
+            "target": "target",
+            "problem_type": "regression",
+            "openai_api_key": "test-key",
+            "retry_count": 0,
+            "preprocessing_decisions": {
+                "num_a": {
+                    "strategy": "drop",
+                    "rationale": "[Leakage Agent] mistaken drop",
+                    "previous_strategy": "standardize",
+                    "previous_rationale": "numeric signal",
+                },
+                "num_b": {"strategy": "keep_as_is", "rationale": "numeric signal"},
+            },
+            "leakage_report": {
+                "dropped_by_leakage": ["num_a"],
+            },
+            "user_kept_flagged_columns": ["num_a"],
+            "user_kept_features": [],
+            "user_custom_features": [],
+            "column_descriptions": {},
+        }
+
+        calls = {"count": 0}
+
+        def fake_call_llm_json(*, user_content, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                meta = json.loads(user_content)
+                assert "num_a" in meta["numeric_columns"]
+                return ({
+                    "proposals": [
+                        {
+                            "name": "num_a_sq",
+                            "formula": "df['num_a'] ** 2",
+                            "benefit": "Uses the kept flagged column",
+                            "leakage_risk": "low",
+                            "leakage_reason": "User approved this input column",
+                        }
+                    ],
+                    "strategy_summary": "test strategy",
+                }, None)
+            return ({"updates": {}}, None)
+
+        with patch("agents.feature_agent.call_llm_json", side_effect=fake_call_llm_json), \
+             patch("agents.feature_agent.generate_polynomial_features", return_value=[]), \
+             patch("agents.feature_agent.generate_target_encoding", return_value=df):
+            result = feature_agent(state)
+
+        assert result["feature_proposals"][0]["name"] == "num_a_sq"
+        assert result["feature_analysis"]["n_proposed"] >= 1

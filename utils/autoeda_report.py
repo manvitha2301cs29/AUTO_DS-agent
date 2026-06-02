@@ -36,7 +36,6 @@ import matplotlib.pyplot as plt
 
 from utils.config_loader import cfg
 from utils.logger import get_logger
-from utils.stats_safety import clean_numeric_frame_for_corr, safe_corr
 
 log = get_logger(__name__)
 
@@ -55,7 +54,7 @@ def _overview(df: pd.DataFrame, target: str) -> dict:
         "n_rows": len(df),
         "n_cols": len(df.columns),
         "n_numeric": int(df.select_dtypes("number").shape[1]),
-        "n_categorical": int(df.select_dtypes(["str", "object", "category", "bool"]).shape[1]),
+        "n_categorical": int(df.select_dtypes(["object", "category", "bool"]).shape[1]),
         "n_datetime": int(df.select_dtypes(["datetime", "datetimetz"]).shape[1]),
         "total_missing_pct": round(float(missing.mean() * 100), 2),
         "n_duplicate_rows": int(df.duplicated().sum()),
@@ -117,7 +116,7 @@ def _plot_distributions(df: pd.DataFrame, target: str, max_cols: int = 20) -> st
 
 
 def _plot_correlation(df: pd.DataFrame, target: str) -> str:
-    num_df = clean_numeric_frame_for_corr(df)
+    num_df = df.select_dtypes("number")
     if num_df.shape[1] < 2:
         return ""
     method = cfg("autoeda.correlation_method", default="pearson")
@@ -201,20 +200,20 @@ def _data_quality_warnings(df: pd.DataFrame, target: str) -> list[str]:
     if n_dup > 0:
         warnings.append(f"🟡 {n_dup} duplicate rows detected")
     # High cardinality
-    for col in df.select_dtypes(["str", "object", "category"]).columns:
+    for col in df.select_dtypes(["object", "category"]).columns:
         if col == target:
             continue
         n = df[col].nunique()
         if n > 100:
             warnings.append(f"🟡 '{col}' has {n} unique values (high cardinality)")
     # Target leakage candidates
-    num_df = clean_numeric_frame_for_corr(df)
+    num_df = df.select_dtypes("number")
     if target in num_df.columns:
         others = [c for c in num_df.columns if c != target]
         for col in others:
             try:
-                corr = safe_corr(num_df[col], num_df[target])
-                if corr is not None and abs(corr) > 0.95:
+                corr = abs(num_df[col].corr(num_df[target]))
+                if corr > 0.95:
                     warnings.append(f"🔴 '{col}' has {corr:.3f} correlation with target — possible leakage")
             except Exception:
                 pass
